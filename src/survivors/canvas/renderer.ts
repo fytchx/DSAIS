@@ -1,0 +1,874 @@
+// Survivors renderer. Everything that can be drawn once is drawn once into an
+// offscreen canvas (floor, enemy bodies, player, gems) and blitted after.
+// No shadowBlur, no per-frame gradients, no per-frame allocations beyond a
+// few numbers.
+
+import { ENEMIES, RUN, type ClassId, type EnemyKind } from '../data/index';
+import type { SurvivorsSim } from '../engine/sim';
+import { getAtlas, getFxAtlas, type Atlas, type FxAtlas } from './atlas';
+
+type Sprite = HTMLCanvasElement;
+
+function makeCanvas(w: number, h: number): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = Math.ceil(w);
+  c.height = Math.ceil(h);
+  return c;
+}
+
+/** Seeded noise so the floor looks the same every run. */
+function lcg(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+const DRAW_ROOM_WALLS = false;
+
+export function buildFloor(atlas?: Atlas): HTMLCanvasElement {
+  const W = RUN.arenaW;
+  const H = RUN.arenaH;
+  const c = makeCanvas(W, H);
+  const g = c.getContext('2d', { alpha: false })!;
+  const r = lcg(7);
+  g.fillStyle = '#15161b';
+  g.fillRect(0, 0, W, H);
+  const T = 64;
+  const tiles = atlas?.ready ? atlas.floorTiles : null;
+  if (tiles && atlas?.image) {
+    // painted stone tiles: mostly plain (0-8, 15), some mossy (9-11), rare grates (12-14)
+    const img = atlas.image;
+    for (let y = 0; y < H; y += T) {
+      for (let x = 0; x < W; x += T) {
+        const roll = r();
+        const pick = roll < 0.9 ? [0, 1, 2, 4, 5, 6, 7, 8, 15][(r() * 9) | 0] : roll < 0.98 ? 9 + ((r() * 2) | 0) : 12 + ((r() * 3) | 0);
+        const t = tiles[pick];
+        g.drawImage(img, t[0], t[1], t[2], t[3], x, y, T, T);
+      }
+    }
+    // push the floor back so characters pop (quiet floor = readable fights)
+    g.fillStyle = 'rgba(8,10,16,0.42)';
+    g.fillRect(0, 0, W, H);
+  }
+  // flagstones (fallback until the atlas loads)
+  for (let y = 0; tiles === null && y < H; y += T) {
+    for (let x = 0; x < W; x += T) {
+      const shade = 26 + Math.floor(r() * 12);
+      g.fillStyle = `rgb(${shade},${shade + 1},${shade + 5})`;
+      g.fillRect(x + 1, y + 1, T - 2, T - 2);
+      if (r() < 0.25) {
+        g.strokeStyle = 'rgba(0,0,0,0.45)';
+        g.lineWidth = 1.2;
+        g.beginPath();
+        const sx = x + r() * T;
+        const sy = y + r() * T;
+        g.moveTo(sx, sy);
+        g.lineTo(sx + (r() - 0.5) * 40, sy + (r() - 0.5) * 40);
+        g.lineTo(sx + (r() - 0.5) * 50, sy + (r() - 0.5) * 50);
+        g.stroke();
+      }
+      if (r() < 0.08) {
+        g.fillStyle = 'rgba(40,60,45,0.25)';
+        g.beginPath();
+        g.ellipse(x + r() * T, y + r() * T, 10 + r() * 18, 6 + r() * 12, r() * 3, 0, Math.PI * 2);
+        g.fill();
+      }
+    }
+  }
+  // drain grates
+  for (let i = 0; tiles === null && i < 10; i++) {
+    const gx = RUN.wall + 80 + r() * (W - 2 * RUN.wall - 160);
+    const gy = RUN.wall + 80 + r() * (H - 2 * RUN.wall - 160);
+    g.fillStyle = '#0c0c10';
+    g.fillRect(gx, gy, 40, 28);
+    g.strokeStyle = '#3a3d47';
+    g.lineWidth = 2;
+    for (let k = 0; k < 5; k++) {
+      g.beginPath();
+      g.moveTo(gx + 4 + k * 8, gy + 2);
+      g.lineTo(gx + 4 + k * 8, gy + 26);
+      g.stroke();
+    }
+  }
+  // chains bolted to the floor (prison mood)
+  g.strokeStyle = 'rgba(120,110,95,0.35)';
+  g.lineWidth = 2;
+  for (let i = 0; tiles === null && i < 14; i++) {
+    const cx = RUN.wall + 60 + r() * (W - 2 * RUN.wall - 120);
+    const cy = RUN.wall + 60 + r() * (H - 2 * RUN.wall - 120);
+    const ang = r() * Math.PI * 2;
+    for (let k = 0; k < 6; k++) {
+      g.beginPath();
+      g.ellipse(cx + Math.cos(ang) * k * 9, cy + Math.sin(ang) * k * 9, 5, 3, ang + (k % 2) * 1.57, 0, Math.PI * 2);
+      g.stroke();
+    }
+  }
+  // infinite map: the floor tile repeats forever, so no wall ring or corner
+  // braziers (they would repeat every 1536 px)
+  if (!DRAW_ROOM_WALLS) return c;
+  // wall ring
+  const w = RUN.wall;
+  g.fillStyle = '#26221f';
+  g.fillRect(0, 0, W, w);
+  g.fillRect(0, H - w, W, w);
+  g.fillRect(0, 0, w, H);
+  g.fillRect(W - w, 0, w, H);
+  g.strokeStyle = '#3d362f';
+  g.lineWidth = 2;
+  for (let y = 0; y < H; y += 16) {
+    const off = (y / 16) % 2 ? 16 : 0;
+    for (let x = off; x < W; x += 32) {
+      if (x > w && x < W - w && y > w && y < H - w) continue;
+      g.strokeRect(x, y, 32, 16);
+    }
+  }
+  g.strokeStyle = '#8c6330';
+  g.lineWidth = 3;
+  g.strokeRect(w, w, W - 2 * w, H - 2 * w);
+  // braziers in the corners (static glow baked in)
+  const corners: Array<[number, number]> = [[w + 30, w + 30], [W - w - 30, w + 30], [w + 30, H - w - 30], [W - w - 30, H - w - 30]];
+  for (const [bx, by] of corners) {
+    const grd = g.createRadialGradient(bx, by, 2, bx, by, 110);
+    grd.addColorStop(0, 'rgba(242,122,46,0.35)');
+    grd.addColorStop(1, 'rgba(242,122,46,0)');
+    g.fillStyle = grd;
+    g.fillRect(bx - 110, by - 110, 220, 220);
+    g.fillStyle = '#3a3330';
+    g.fillRect(bx - 10, by - 10, 20, 20);
+    g.fillStyle = '#f27a2e';
+    g.beginPath();
+    g.arc(bx, by, 6, 0, Math.PI * 2);
+    g.fill();
+  }
+  return c;
+}
+
+function enemySprite(kind: EnemyKind): Sprite {
+  const d = ENEMIES[kind];
+  const R = d.radius;
+  const S = R * 2 + 8;
+  const c = makeCanvas(S, S);
+  const g = c.getContext('2d')!;
+  const m = S / 2;
+  // ground shadow
+  g.fillStyle = 'rgba(0,0,0,0.4)';
+  g.beginPath();
+  g.ellipse(m, m + R * 0.55, R, R * 0.45, 0, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = d.color;
+  g.strokeStyle = '#0b0c10';
+  g.lineWidth = 2;
+  if (kind === 'thrall') {
+    g.beginPath();
+    g.arc(m, m, R, 0, Math.PI * 2);
+    g.fill();
+    g.stroke();
+    g.strokeStyle = '#5a5a52';
+    g.beginPath();
+    g.moveTo(m - R, m + 2);
+    g.lineTo(m + R, m + 2);
+    g.stroke();
+  } else if (kind === 'stalker') {
+    g.beginPath();
+    g.moveTo(m, m - R - 2);
+    g.lineTo(m + R, m + R * 0.7);
+    g.lineTo(m - R, m + R * 0.7);
+    g.closePath();
+    g.fill();
+    g.stroke();
+  } else if (kind === 'hexer') {
+    g.beginPath();
+    g.moveTo(m, m - R - 3);
+    g.lineTo(m + R, m);
+    g.lineTo(m, m + R + 1);
+    g.lineTo(m - R, m);
+    g.closePath();
+    g.fill();
+    g.stroke();
+    g.fillStyle = '#f0db85';
+    g.beginPath();
+    g.arc(m, m - 2, 3, 0, Math.PI * 2);
+    g.fill();
+  } else {
+    g.beginPath();
+    g.arc(m, m, R, 0, Math.PI * 2);
+    g.fill();
+    g.lineWidth = 3;
+    g.stroke();
+    g.fillStyle = '#2a1414';
+    g.fillRect(m - R * 0.6, m - R * 0.25, R * 1.2, R * 0.3);
+    g.fillStyle = '#ffd147';
+    g.fillRect(m - R * 0.45, m - R * 0.2, 6, 5);
+    g.fillRect(m + R * 0.45 - 6, m - R * 0.2, 6, 5);
+  }
+  // eyes for small enemies
+  if (kind !== 'warden') {
+    g.fillStyle = '#ffcf70';
+    g.fillRect(m - 4, m - 3, 2, 2);
+    g.fillRect(m + 2, m - 3, 2, 2);
+  }
+  return c;
+}
+
+function whiteSprite(src: Sprite): Sprite {
+  const c = makeCanvas(src.width, src.height);
+  const g = c.getContext('2d')!;
+  g.drawImage(src, 0, 0);
+  g.globalCompositeOperation = 'source-in';
+  g.fillStyle = '#ffffff';
+  g.fillRect(0, 0, c.width, c.height);
+  return c;
+}
+
+function playerSprite(classId: ClassId): Sprite {
+  const S = 44;
+  const c = makeCanvas(S, S);
+  const g = c.getContext('2d')!;
+  const m = S / 2;
+  g.fillStyle = 'rgba(0,0,0,0.45)';
+  g.beginPath();
+  g.ellipse(m, m + 10, 15, 6, 0, 0, Math.PI * 2);
+  g.fill();
+  g.strokeStyle = '#0b0c10';
+  g.lineWidth = 2;
+  if (classId === 'mage') {
+    // robe
+    g.fillStyle = '#2c3f8f';
+    g.beginPath();
+    g.arc(m, m, 12, 0, Math.PI * 2);
+    g.fill();
+    g.stroke();
+    g.fillStyle = '#7f9cff';
+    g.beginPath();
+    g.arc(m, m, 7, 0, Math.PI * 2);
+    g.fill();
+    // hood + glowing eyes
+    g.fillStyle = '#1b2350';
+    g.beginPath();
+    g.arc(m, m - 4, 7, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = '#9fdcff';
+    g.fillRect(m - 3, m - 5, 2, 2);
+    g.fillRect(m + 1, m - 5, 2, 2);
+    return c;
+  }
+  g.fillStyle = '#7a5a38';
+  g.beginPath();
+  g.arc(m, m, 13, 0, Math.PI * 2);
+  g.fill();
+  g.stroke();
+  g.fillStyle = '#9aa0ad';
+  g.beginPath();
+  g.arc(m - 11, m - 2, 6, 0, Math.PI * 2);
+  g.arc(m + 11, m - 2, 6, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = '#c8a46a';
+  g.beginPath();
+  g.arc(m, m - 3, 7, 0, Math.PI * 2);
+  g.fill();
+  g.stroke();
+  return c;
+}
+
+function gemSprite(color: string, size: number): Sprite {
+  const S = size * 2 + 4;
+  const c = makeCanvas(S, S);
+  const g = c.getContext('2d')!;
+  const m = S / 2;
+  g.fillStyle = color;
+  g.strokeStyle = 'rgba(255,255,255,0.7)';
+  g.lineWidth = 1;
+  g.beginPath();
+  g.moveTo(m, m - size);
+  g.lineTo(m + size * 0.7, m);
+  g.lineTo(m, m + size);
+  g.lineTo(m - size * 0.7, m);
+  g.closePath();
+  g.fill();
+  g.stroke();
+  return c;
+}
+
+export class SurvivorsRenderer {
+  private floor: HTMLCanvasElement;
+  private enemySprites: Record<string, Sprite> = {};
+  private enemyFlash: Record<string, Sprite> = {};
+  private players: Partial<Record<ClassId, Sprite>> = {};
+  private gemSmall: Sprite;
+  private gemBig: Sprite;
+  private atlas: Atlas;
+  private floorIsArt = false;
+  private shadow: Sprite;
+  private fxa: FxAtlas;
+  /** Player settings the renderer honours (set by the HUD). */
+  showDamage = true;
+  reducedFx = false;
+  shake = true;
+  private digits: Sprite;
+  camX = 0;
+  camY = 0;
+  /** World units visible across the narrow screen axis. */
+  zoom = 1;
+
+  constructor() {
+    this.floor = buildFloor();
+    for (const k of Object.keys(ENEMIES) as EnemyKind[]) {
+      this.enemySprites[k] = enemySprite(k);
+      this.enemyFlash[k] = whiteSprite(this.enemySprites[k]);
+    }
+    this.gemSmall = gemSprite('#7fd6ff', 5);
+    this.gemBig = gemSprite('#c79bff', 7);
+    this.atlas = getAtlas();
+    this.shadow = shadowSprite();
+    this.fxa = getFxAtlas();
+    this.digits = digitSprite();
+  }
+
+  draw(ctx: CanvasRenderingContext2D, sim: SurvivorsSim, cssW: number, cssH: number, dpr: number, frameDt = 1 / 60): void {
+    // World scale: show ~430 world px across the short side, so portrait
+    // phones see a little more vertically.
+    const short = Math.min(cssW, cssH);
+    this.zoom = short / 430;
+    const viewW = cssW / this.zoom;
+    const viewH = cssH / this.zoom;
+    // camera follows the player, clamped to the room
+    const tx = sim.px - viewW / 2;
+    const ty = sim.py - viewH / 2;
+    // frame-rate independent follow (same feel at 60, 90 or 120 Hz)
+    const k = 1 - Math.exp(-Math.min(0.1, frameDt) * 18);
+    this.camX += (tx - this.camX) * k;
+    this.camY += (ty - this.camY) * k;
+    let cx = this.camX;
+    let cy = this.camY;
+    // small shake while the player's hurt flash is on
+    if (this.shake && sim.hurtFlash > 0) {
+      const a = sim.hurtFlash * 14;
+      cx += Math.sin(sim.time * 97) * a;
+      cy += Math.cos(sim.time * 83) * a;
+    }
+    const s = this.zoom * dpr;
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#0b0c10';
+    ctx.fillRect(0, 0, cssW * dpr, cssH * dpr);
+    ctx.setTransform(s, 0, 0, s, -cx * s, -cy * s);
+    ctx.imageSmoothingEnabled = false;
+    const art = this.atlas.ready;
+    if (art && !this.floorIsArt) {
+      this.floor = buildFloor(this.atlas);
+      this.floorIsArt = true;
+    }
+
+    // floor: the baked 1536 px tile repeats forever; blit only the visible
+    // part of each copy that touches the view (1 to 4 drawImage calls)
+    {
+      const FW = this.floor.width;
+      const FH = this.floor.height;
+      const vx0 = Math.floor(cx) - 1;
+      const vy0 = Math.floor(cy) - 1;
+      const vx1 = vx0 + Math.ceil(viewW) + 3;
+      const vy1 = vy0 + Math.ceil(viewH) + 3;
+      for (let oy = Math.floor(vy0 / FH) * FH; oy < vy1; oy += FH) {
+        for (let ox = Math.floor(vx0 / FW) * FW; ox < vx1; ox += FW) {
+          const ax = Math.max(vx0, ox);
+          const ay = Math.max(vy0, oy);
+          const bw = Math.min(vx1, ox + FW) - ax;
+          const bh = Math.min(vy1, oy + FH) - ay;
+          if (bw > 0 && bh > 0) ctx.drawImage(this.floor, ax - ox, ay - oy, bw, bh, ax, ay, bw, bh);
+        }
+      }
+    }
+
+    const left = cx - 60;
+    const right = cx + viewW + 60;
+    const top = cy - 60;
+    const bottom = cy + viewH + 60;
+
+    // telegraphs (under everything)
+    for (const f of sim.fx) {
+      if (f.kind !== 'slam') continue;
+      const p = 1 - f.life / f.maxLife;
+      // danger zone: bright fill that strengthens as it lands, a solid outer
+      // rim (where safety starts) and an inner ring growing to meet it
+      const col = f.color || '#ff3b3b';
+      ctx.globalAlpha = 0.22 + 0.28 * p;
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 0.95;
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#000';
+      ctx.stroke();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = col;
+      ctx.stroke();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#fff1d6';
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.radius * p, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    // ground zones (Pyre Trail)
+    for (const z of sim.zones) {
+      if (z.x < left || z.x > right || z.y < top || z.y > bottom) continue;
+      ctx.globalAlpha = 0.25 + 0.35 * (z.life / z.maxLife);
+      ctx.fillStyle = z.kind === 'fissure' ? '#e0622e' : '#ff8a3d';
+      ctx.beginPath();
+      ctx.arc(z.x, z.y, z.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    // gems
+    for (const g of sim.gems) {
+      if (g.x < left || g.x > right || g.y < top || g.y > bottom) continue;
+      if (art) {
+        const fr = this.atlas.frames('pickups', 'gem');
+        if (fr) {
+          const h = g.value >= 3 ? 15 : 11;
+          this.atlas.draw(ctx, fr[0], g.x, g.y + h / 2, h, false, false);
+          continue;
+        }
+      }
+      const spr = g.value >= 3 ? this.gemBig : this.gemSmall;
+      ctx.drawImage(spr, g.x - spr.width / 2, g.y - spr.height / 2);
+    }
+
+    // Gear Chests (atlas pickup sprite, gentle bob + glow)
+    if (sim.chests.length) {
+      const fr = art ? this.atlas.frames('pickups', 'chest') : null;
+      for (const c of sim.chests) {
+        if (c.x < left || c.x > right || c.y < top || c.y > bottom) continue;
+        const bob = Math.sin(sim.time * 4) * 2;
+        ctx.globalAlpha = 0.35 + 0.15 * Math.sin(sim.time * 6);
+        ctx.fillStyle = '#e0a040';
+        ctx.beginPath();
+        ctx.ellipse(c.x, c.y + 8, 16, 6, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        if (fr) this.atlas.draw(ctx, fr[0], c.x, c.y + 8 + bob, 22, false, false);
+        else {
+          ctx.fillStyle = '#8a5a24';
+          ctx.fillRect(c.x - 10, c.y - 6 + bob, 20, 14);
+          ctx.strokeStyle = '#e0a040';
+          ctx.strokeRect(c.x - 10, c.y - 6 + bob, 20, 14);
+        }
+      }
+    }
+
+    // elite auras (under the elite's body)
+    for (const e of sim.elitesAlive) {
+      if (!e.alive || e.x < left || e.x > right || e.y < top || e.y > bottom) continue;
+      const col = sim.eliteDef(e)?.color ?? '#e0a040';
+      const fy = e.y + e.radius * 0.9;
+      const pulse = 1 + 0.08 * Math.sin(sim.time * 5);
+      ctx.globalAlpha = 0.28;
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.ellipse(e.x, fy, e.radius * 1.5 * pulse, e.radius * 0.6 * pulse, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 0.9;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    // enemies: cheap y-sort by insertion into buckets would be nicer, but a
+    // plain sort on <=260 items is ~10µs, fine.
+    const list = sim.enemies;
+    list.sort(byY);
+    for (const e of list) {
+      if (e.x < left || e.x > right || e.y < top || e.y > bottom) continue;
+      if (art && this.drawEnemyArt(ctx, sim, e)) {
+        // drawn from the atlas
+      } else {
+        const spr = e.flash > 0 ? this.enemyFlash[e.kind] : this.enemySprites[e.kind];
+        ctx.drawImage(spr, e.x - spr.width / 2, e.y - spr.height / 2);
+      }
+    }
+    // status rings, batched: one path + one stroke per status instead of one
+    // per enemy (a Frost Nova used to mean 100+ separate strokes a frame)
+    for (let k = 0; k < 5; k++) {
+      ctx.beginPath();
+      let any = false;
+      for (const e of list) {
+        if (!e.alive || e.x < left || e.x > right || e.y < top || e.y > bottom) continue;
+        const st = e.freeze > 0 ? 0 : e.armorBreak > 0 ? 1 : e.burn > 0 ? 2 : e.bleed > 0 ? 3 : e.chill > 0 ? 4 : -1;
+        if (st !== k) continue;
+        const rx = e.radius + 2;
+        const fy = e.y + e.radius * 0.9;
+        ctx.moveTo(e.x + rx, fy);
+        ctx.ellipse(e.x, fy, rx, rx * 0.42, 0, 0, Math.PI * 2);
+        any = true;
+      }
+      if (!any) continue;
+      ctx.strokeStyle = RING_COLORS[k];
+      ctx.lineWidth = k === 0 ? 2.5 : 1.5;
+      ctx.stroke();
+    }
+
+    // player
+    const blink = sim.hurtFlash > 0 && ((sim.hurtFlash * 30) | 0) % 2 === 0;
+    const pid = sim.cls.id;
+    if (sim.invuln > 0) ctx.globalAlpha = 0.55;
+    const pArt = art && this.drawPlayerArt(ctx, sim, blink);
+    if (!pArt) {
+      const pSpr = this.players[pid] ?? (this.players[pid] = playerSprite(pid));
+      if (!blink) ctx.drawImage(pSpr, sim.px - pSpr.width / 2, sim.py - pSpr.height / 2);
+    }
+    ctx.globalAlpha = 1;
+    if (sim.shoutBuff > 0) {
+      ctx.strokeStyle = '#e0a040';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(sim.px, sim.py, 20, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    // facing tick (weapon) — only for the placeholder sprites
+    if (!pArt) {
+    ctx.strokeStyle = '#d9dbe6';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(sim.px + sim.faceX * 10, sim.py + sim.faceY * 10);
+    ctx.lineTo(sim.px + sim.faceX * 22, sim.py + sim.faceY * 22);
+    ctx.stroke();
+    }
+
+    // shots
+    const fxOk = this.fxa.ready;
+    for (const sh of sim.shots) {
+      if (sh.x < left || sh.x > right || sh.y < top || sh.y > bottom) continue;
+      if (fxOk && this.drawShotFx(ctx, sim, sh)) continue;
+      if (sh.kind === 'axe') {
+        ctx.fillStyle = '#d99947';
+        ctx.save();
+        ctx.translate(sh.x, sh.y);
+        ctx.rotate(sim.time * 18);
+        ctx.fillRect(-6, -2, 12, 4);
+        ctx.fillRect(-2, -6, 4, 12);
+        ctx.restore();
+      } else if (sh.kind === 'fireball') {
+        ctx.fillStyle = '#f27a2e';
+        ctx.beginPath();
+        ctx.arc(sh.x, sh.y, 7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffd147';
+        ctx.beginPath();
+        ctx.arc(sh.x, sh.y, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (sh.kind === 'orb') {
+        ctx.globalAlpha = 0.25;
+        ctx.fillStyle = '#b37dff';
+        ctx.beginPath();
+        ctx.arc(sh.x, sh.y, 16, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        ctx.beginPath();
+        ctx.arc(sh.x, sh.y, 8, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (sh.kind === 'lance') {
+        ctx.strokeStyle = '#bfefff';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(sh.x, sh.y);
+        ctx.lineTo(sh.x - sh.vx * 0.03, sh.y - sh.vy * 0.03);
+        ctx.stroke();
+      } else if (sh.windup > 0) {
+        // telegraph: a growing ring where the bolt forms
+        ctx.strokeStyle = '#a676e0';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(sh.x, sh.y, 4 + (0.55 - sh.windup) * 18, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 0.35;
+        ctx.beginPath();
+        ctx.moveTo(sh.x, sh.y);
+        ctx.lineTo(sh.x + sh.vx * 0.6, sh.y + sh.vy * 0.6);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      } else {
+        ctx.fillStyle = '#c99bff';
+        ctx.beginPath();
+        ctx.arc(sh.x, sh.y, 5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // ability effects
+    for (const f of sim.fx) {
+      if (f.kind === 'slam') continue;
+      if (this.reducedFx && DECOR_FX.has(f.kind)) continue;
+      const p = f.life / f.maxLife;
+      ctx.globalAlpha = Math.max(0, p);
+      if (fxOk && this.drawEffectFx(ctx, f, p)) continue;
+      ctx.strokeStyle = f.color;
+      ctx.fillStyle = f.color;
+      if (f.kind === 'arc') {
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.radius * (0.75 + 0.25 * (1 - p)), f.angle - f.arc, f.angle + f.arc);
+        ctx.stroke();
+        ctx.globalAlpha = Math.max(0, p) * 0.18;
+        ctx.beginPath();
+        ctx.moveTo(f.x, f.y);
+        ctx.arc(f.x, f.y, f.radius, f.angle - f.arc, f.angle + f.arc);
+        ctx.closePath();
+        ctx.fill();
+      } else if (f.kind === 'nova' || f.kind === 'synergy') {
+        ctx.lineWidth = f.kind === 'synergy' ? 6 : 4;
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.radius * (1 - p * 0.6), 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (f.kind === 'shout') {
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.radius * (1 - p * 0.8), 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (f.kind === 'crescent') {
+        ctx.lineWidth = 10;
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.radius * (0.7 + 0.3 * (1 - p)), f.angle - f.arc, f.angle + f.arc);
+        ctx.stroke();
+      } else if (f.kind === 'bolt') {
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(f.x, f.y);
+        const mx = (f.x + f.x2) / 2 + (((f.x * 7) | 0) % 9) - 4;
+        const my = (f.y + f.y2) / 2 + (((f.y * 5) | 0) % 9) - 4;
+        ctx.lineTo(mx, my);
+        ctx.lineTo(f.x2, f.y2);
+        ctx.stroke();
+      } else if (f.kind === 'blink') {
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.radius * (1.2 - p * 0.5), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = Math.max(0, p) * 0.4;
+        ctx.lineWidth = 6;
+        ctx.beginPath();
+        ctx.moveTo(f.x, f.y);
+        ctx.lineTo(f.x2, f.y2);
+        ctx.stroke();
+      } else if (f.kind === 'dash') {
+        ctx.lineWidth = 10;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(f.x, f.y);
+        ctx.lineTo(sim.px, sim.py);
+        ctx.stroke();
+        ctx.lineCap = 'butt';
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // elite nameplates + health bars (at most a few on screen)
+    for (const e of sim.elitesAlive) {
+      if (!e.alive || e.x < left || e.x > right || e.y < top || e.y > bottom) continue;
+      const def = sim.eliteDef(e);
+      const h = (ART_HEIGHT[e.kind] ?? e.radius * 2.6) * (def?.radiusMul ?? 1);
+      const by = e.y + e.radius * 0.9 - h - 8;
+      ctx.fillStyle = '#000';
+      ctx.fillRect(e.x - 30, by, 60, 6);
+      ctx.fillStyle = def?.color ?? '#e0a040';
+      ctx.fillRect(e.x - 29, by + 1, 58 * Math.max(0, e.hp / e.maxHp), 4);
+      ctx.font = '700 9px Cinzel, serif';
+      ctx.textAlign = 'center';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#000';
+      const label = def ? def.name : 'Elite';
+      ctx.strokeText(label, e.x, by - 3);
+      ctx.fillStyle = '#f4e4c1';
+      ctx.fillText(label, e.x, by - 3);
+    }
+
+    // Warden health bar over head
+    if (sim.warden && sim.warden.alive) {
+      const w = sim.warden;
+      ctx.fillStyle = '#000';
+      ctx.fillRect(w.x - 40, w.y - w.radius - 16, 80, 7);
+      ctx.fillStyle = w.hp < w.maxHp * 0.35 ? '#ff3b3b' : '#eb5757';
+      ctx.fillRect(w.x - 39, w.y - w.radius - 15, 78 * Math.max(0, w.hp / w.maxHp), 5);
+    }
+
+    // damage numbers
+    // pre-drawn outlined digits: fillText per number was the costliest thing
+    // in a big hit (text shaping on Android), now it's a few drawImage calls
+    const dg = this.digits;
+    for (const t of this.showDamage ? sim.texts : NO_TEXTS) {
+      if (t.x < left || t.x > right || t.y < top || t.y > bottom) continue;
+      ctx.globalAlpha = Math.min(1, t.life * 3);
+      const label = t.label;
+      const n = label.length;
+      const row = t.crit ? DIGIT_H : 0;
+      const sc = t.crit ? 0.62 : 0.5;
+      const w = DIGIT_W * sc;
+      let x = t.x - (n * w) / 2;
+      for (let i = 0; i < n; i++) {
+        const d = label.charCodeAt(i) - 48;
+        if (d >= 0 && d <= 9) ctx.drawImage(dg, d * DIGIT_W, row, DIGIT_W, DIGIT_H, x, t.y - DIGIT_H * sc, w, DIGIT_H * sc);
+        x += w * 0.86;
+      }
+    }
+    ctx.globalAlpha = 1;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+
+  /** Projectile from the FX sheet. Returns false to use the old shapes. */
+  private drawShotFx(ctx: CanvasRenderingContext2D, sim: SurvivorsSim, sh: SurvivorsSim['shots'][number]): boolean {
+    const fx = this.fxa;
+    const ang = Math.atan2(sh.vy, sh.vx);
+    if (sh.kind === 'axe') {
+      const fr = fx.frames('axe')!;
+      const r = fr[((sim.time * 14) | 0) % fr.length];
+      fx.draw(ctx, r, '#e0a050', sh.x, sh.y, 20, (20 * r[3]) / r[2], 0);
+    } else if (sh.kind === 'fireball') {
+      const r = fx.frames('fireball')![0];
+      fx.draw(ctx, r, '#f27a2e', sh.x - Math.cos(ang) * 8, sh.y - Math.sin(ang) * 8, 32, 11, ang);
+      fx.draw(ctx, fx.frames('ball')![0], '#ffd147', sh.x, sh.y, 7, 7, 0);
+    } else if (sh.kind === 'orb') {
+      const r = fx.frames('ring')![0];
+      fx.draw(ctx, r, '#b37dff', sh.x, sh.y, 30, 30, 0);
+    } else if (sh.kind === 'lance') {
+      const r = fx.frames('streak')![0];
+      fx.draw(ctx, r, '#bfefff', sh.x - Math.cos(ang) * 14, sh.y - Math.sin(ang) * 14, 40, 9, ang);
+    } else if (sh.windup > 0) {
+      return false; // keep the telegraph ring
+    } else {
+      fx.draw(ctx, fx.frames('ball')![0], '#c99bff', sh.x, sh.y, 10, 10, 0);
+    }
+    return true;
+  }
+
+  /** Ability effect from the FX sheet. Returns false to use the old shapes. */
+  private drawEffectFx(ctx: CanvasRenderingContext2D, f: SurvivorsSim['fx'][number], p: number): boolean {
+    const fx = this.fxa;
+    const t = 1 - p; // 0 -> 1 over the effect's life
+    if (f.kind === 'arc') {
+      const fr = fx.frames('slash')!;
+      const r = fr[Math.min(fr.length - 1, (t * fr.length) | 0)];
+      const w = f.radius * 1.5;
+      const cx = f.x + Math.cos(f.angle) * f.radius * 0.5;
+      const cy = f.y + Math.sin(f.angle) * f.radius * 0.5;
+      fx.draw(ctx, r, f.color, cx, cy, w, (w * r[3]) / r[2], f.angle);
+      return true;
+    }
+    if (f.kind === 'crescent') {
+      const r = fx.frames('slash')![1];
+      const w = f.radius * (1.7 + 0.3 * t);
+      fx.draw(ctx, r, f.color, f.x + Math.cos(f.angle) * f.radius * 0.4, f.y + Math.sin(f.angle) * f.radius * 0.4, w, (w * r[3]) / r[2], f.angle);
+      return true;
+    }
+    if (f.kind === 'nova' || f.kind === 'synergy' || f.kind === 'shout') {
+      const fr = fx.frames('nova')!;
+      const r = fr[Math.min(fr.length - 1, (t * fr.length) | 0)];
+      const d = f.radius * 2 * (0.55 + 0.45 * t);
+      fx.draw(ctx, r, f.color, f.x, f.y, d, d * 0.8, 0);
+      return true;
+    }
+    return false;
+  }
+
+  /** Atlas enemy: walk cycle, faces the player, white on hit. */
+  private drawEnemyArt(ctx: CanvasRenderingContext2D, sim: SurvivorsSim, e: SurvivorsSim['enemies'][number]): boolean {
+    const a = this.atlas;
+    const sheet = e.kind;
+    const walk = a.frames(sheet, 'walk');
+    if (!walk) return false;
+    const h = (ART_HEIGHT[sheet] ?? e.radius * 2.6) * (sim.eliteDef(e)?.radiusMul ?? 1);
+    const foot = e.y + e.radius * 0.9;
+    ctx.drawImage(this.shadow, e.x - e.radius * 1.1, foot - e.radius * 0.38, e.radius * 2.2, e.radius * 0.76);
+    let fr = walk[0];
+    const still = e.freeze > 0 || e.stun > 0;
+    const atk = a.frames(sheet, 'attack');
+    if (atk && (sheet === 'warden' || e.elite) && e.telegraph > 0) fr = atk[0];
+    else if (atk && sheet === 'hexer' && e.shotCd < 0.35) fr = atk[0];
+    else if (!still) fr = walk[((sim.time * (sheet === 'stalker' ? 12 : 7) + e.id * 0.37) | 0) % walk.length];
+    a.draw(ctx, fr, e.x, foot, h, sim.px < e.x, e.flash > 0);
+    return true;
+  }
+
+  /** Atlas player: idle/walk/attack, faces where it aims. */
+  private drawPlayerArt(ctx: CanvasRenderingContext2D, sim: SurvivorsSim, blink: boolean): boolean {
+    const a = this.atlas;
+    const sheet = sim.cls.id;
+    const walk = a.frames(sheet, 'walk');
+    if (!walk) return false;
+    const foot = sim.py + 14;
+    ctx.drawImage(this.shadow, sim.px - 15, foot - 5, 30, 10);
+    const atk = a.frames(sheet, 'attack');
+    const moving = sim.input.mx * sim.input.mx + sim.input.my * sim.input.my > 0.01;
+    let fr = walk[0];
+    if (atk && sim.castFlash > 0) fr = atk[atk.length - 1];
+    else if (moving) fr = walk[((sim.time * 9) | 0) % walk.length];
+    a.draw(ctx, fr, sim.px, foot, ART_HEIGHT[sheet] ?? 44, sim.faceX < 0, blink);
+    return true;
+  }
+
+  /** Snap the camera to the player (run start). */
+  snap(sim: SurvivorsSim, cssW: number, cssH: number): void {
+    const short = Math.min(cssW, cssH);
+    this.zoom = short / 430;
+    const viewW = cssW / this.zoom;
+    const viewH = cssH / this.zoom;
+    this.camX = sim.px - viewW / 2;
+    this.camY = sim.py - viewH / 2;
+  }
+}
+
+/** On-screen height (world px) of each sheet's frames. */
+const ART_HEIGHT: Record<string, number> = { warrior: 44, mage: 44, thrall: 36, stalker: 26, hexer: 36, warden: 84 };
+
+const DECOR_FX = new Set(['arc', 'crescent', 'nova', 'synergy', 'shout']);
+const NO_TEXTS: never[] = [];
+
+const RING_COLORS = ['#e8fbff', '#ffe08a', '#ff8a3d', '#c0392b', '#73ccff'];
+
+const DIGIT_W = 18;
+const DIGIT_H = 26;
+
+/** 0-9 drawn once with a dark outline: row 0 white, row 1 gold (crits). */
+function digitSprite(): Sprite {
+  const c = makeCanvas(DIGIT_W * 10, DIGIT_H * 2);
+  const g = c.getContext('2d')!;
+  g.font = 'bold 22px system-ui, sans-serif';
+  g.textAlign = 'center';
+  g.textBaseline = 'alphabetic';
+  g.lineJoin = 'round';
+  g.lineWidth = 4;
+  g.strokeStyle = '#120c08';
+  for (let row = 0; row < 2; row++) {
+    g.fillStyle = row ? '#ffd147' : '#f2f2f2';
+    for (let d = 0; d < 10; d++) {
+      const x = d * DIGIT_W + DIGIT_W / 2;
+      const y = row * DIGIT_H + DIGIT_H - 4;
+      g.strokeText(String(d), x, y);
+      g.fillText(String(d), x, y);
+    }
+  }
+  return c;
+}
+
+function shadowSprite(): Sprite {
+  const c = makeCanvas(32, 12);
+  const g = c.getContext('2d')!;
+  g.fillStyle = 'rgba(0,0,0,0.42)';
+  g.beginPath();
+  g.ellipse(16, 6, 15, 5.5, 0, 0, Math.PI * 2);
+  g.fill();
+  return c;
+}
+
+function byY(a: { y: number }, b: { y: number }): number {
+  return a.y - b.y;
+}
+
+export function clampAxis(cam: number, view: number, world: number): number {
+  if (view >= world) return (world - view) / 2;
+  return Math.max(0, Math.min(world - view, cam));
+}

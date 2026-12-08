@@ -1,0 +1,1704 @@
+// Survivors simulation. Pure TypeScript, no DOM, no React.
+// Fixed 60 Hz step. Every live entity lives in a pooled array and dead ones
+// are swap-compacted back into a pool, so steady-state frames allocate
+// nothing. Enemies are bucketed in a spatial hash each step.
+//
+// NOTE on `query()`: it reuses ONE output array. Never call query() while
+// iterating a previous query() result; copy the target out first.
+
+import {
+  ABILITIES,
+  ABILITY_LEVEL_EFFECTS,
+  ACTS,
+  AFFIXES,
+  ELITE_RULES,
+  CLASSES,
+  ENEMIES,
+  MAX_ABILITIES,
+  MAX_ABILITY_LEVEL,
+  MAX_PASSIVE_LEVEL,
+  MOVEMENT,
+  PASSIVES,
+  RUN,
+  SYNERGIES,
+  spawnRate,
+  waveAt,
+  xpToNext,
+  type AbilityDef,
+  type ActDefinition,
+  type ActEvent,
+  type ActId,
+  type AffixId,
+  type EliteDef,
+  type RandomEventKind,
+  type ClassDef,
+  type ClassId,
+  type EnemyKind,
+  type MovementDef,
+} from '../data/index';
+import { computeRunStats, type RunStats, type StatBonus } from './statCalc';
+
+export const STEP = 1 / 60;
+
+export interface Enemy {
+  id: number;
+  kind: EnemyKind;
+  boss: boolean;
+  x: number;
+  y: number;
+  kx: number; // knockback velocity
+  ky: number;
+  hp: number;
+  maxHp: number;
+  radius: number;
+  speed: number;
+  contactCd: number;
+  shotCd: number;
+  chill: number; // seconds slowed
+  freeze: number; // seconds frozen solid
+  stun: number;
+  armorBreak: number; // seconds of +25% damage taken
+  burnDps: number;
+  burn: number;
+  bleedStacks: number;
+  bleedDps: number; // per stack
+  bleed: number;
+  dotTick: number;
+  flash: number;
+  attackCd: number; // Warden
+  telegraph: number;
+  tx: number;
+  ty: number;
+  /** Named Champion (see data/acts.ts). */
+  elite: boolean;
+  eliteId: string;
+  affix: AffixId | '';
+  dmgMul: number;
+  /** Multipliers on incoming stun / chill duration and knockback. */
+  stunMul: number;
+  slowMul: number;
+  kbMul: number;
+  alive: boolean;
+}
+
+/** A Gear Chest lying on the floor (picked up by walking over it). */
+export interface Chest {
+  x: number;
+  y: number;
+  alive: boolean;
+}
+
+/** Something the HUD should announce (elite incoming, boss, chest). */
+export interface SimBanner {
+  text: string;
+  sub: string;
+  color: string;
+}
+
+export type RandomEventHandler = (sim: SurvivorsSim, ev: Extract<ActEvent, { type: 'random' }>) => void;
+
+/**
+ * Every field set up front, in one order, with number fields holding numbers,
+ * so V8 keeps one hidden class and stores floats unboxed. A bare `{}` grown
+ * to 30 fields made every position write allocate (GC hitches on phones).
+ */
+function newEnemy(): Enemy {
+  return {
+    id: 0, kind: 'thrall', boss: false, x: 0.5, y: 0.5, kx: 0.5, ky: 0.5, hp: 0.5, maxHp: 0.5, radius: 0.5, speed: 0.5,
+    contactCd: 0.5, shotCd: 0.5, chill: 0.5, freeze: 0.5, stun: 0.5, armorBreak: 0.5, burnDps: 0.5, burn: 0.5,
+    bleedStacks: 0, bleedDps: 0.5, bleed: 0.5, dotTick: 0.5, flash: 0.5, attackCd: 0.5, telegraph: 0.5, tx: 0.5, ty: 0.5,
+    elite: false, eliteId: '', affix: '', dmgMul: 0.5, stunMul: 0.5, slowMul: 0.5, kbMul: 0.5, alive: false,
+  };
+}
+
+export interface Gem {
+  x: number;
+  y: number;
+  value: number;
+  pulled: boolean;
+  alive: boolean;
+}
+
+export type ShotKind = 'axe' | 'fireball' | 'orb' | 'lance' | 'hex';
+
+export interface Shot {
+  kind: ShotKind;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  damage: number;
+  life: number;
+  pierce: number;
+  friendly: boolean;
+  windup: number; // telegraph before it moves (hexer bolts)
+  radius: number; // splash / zap radius
+  aux: number; // burn duration (fireball), zap timer (orb)
+  aux2: number; // meteor timer (orb)
+  hitMask: number;
+  alive: boolean;
+}
+
+export type ZoneKind = 'pyre' | 'fissure';
+
+export interface Zone {
+  kind: ZoneKind;
+  x: number;
+  y: number;
+  radius: number;
+  dps: number;
+  life: number;
+  maxLife: number;
+  tick: number;
+  alive: boolean;
+}
+
+export type FxKind = 'arc' | 'nova' | 'slam' | 'dash' | 'synergy' | 'bolt' | 'blink' | 'shout' | 'crescent';
+
+export interface Fx {
+  kind: FxKind;
+  x: number;
+  y: number;
+  x2: number;
+  y2: number;
+  angle: number;
+  arc: number;
+  radius: number;
+  color: string;
+  life: number;
+  maxLife: number;
+  alive: boolean;
+}
+
+export interface DamageText {
+  x: number;
+  y: number;
+  value: number;
+  /** Pre-built string so drawing allocates nothing. */
+  label: string;
+  life: number;
+  crit: boolean;
+  alive: boolean;
+}
+
+export interface OwnedAbility {
+  def: AbilityDef;
+  level: number;
+  cd: number;
+  damage: number;
+  cooldown: number;
+  range: number;
+  arc: number;
+  count: number;
+  pierce: number;
+  duration: number;
+  radius: number;
+  rankBonus: boolean;
+}
+
+export interface Choice {
+  type: 'unlock' | 'upgrade' | 'passive' | 'heal';
+  id: string;
+  name: string;
+  glyph: string;
+  color: string;
+  level: number; // the level it goes TO
+  text: string;
+  /** Set when taking this pick completes a Lv5 synergy right now. */
+  completesSynergy?: string;
+  /** Set when this ability is part of a synergy the player could reach. */
+  synergyHint?: string;
+}
+
+export interface RunSummary {
+  kills: number;
+  damageDealt: number;
+  time: number;
+  level: number;
+}
+
+export type RunState = 'playing' | 'levelup' | 'dead' | 'won';
+
+export interface SimInput {
+  mx: number;
+  my: number;
+  /** Set true to request the movement ability (consumed next step). */
+  dash: boolean;
+}
+
+export interface SimOptions {
+  classId?: ClassId;
+  /** Two of the class's three starters. Defaults to the first two. */
+  starters?: string[];
+  seed?: number;
+  /** Gear + talent bonuses. */
+  bonuses?: Partial<StatBonus>[];
+  /** Active Legendary class enhancers (ids from data/gear.ts). */
+  enhancers?: string[];
+  /** Reroll tokens bought with Gold, added to the run's free rerolls. */
+  rerollTokens?: number;
+  /** Which act to run (default: Act 1, The Prison). */
+  actId?: ActId;
+}
+
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const CELL = 64;
+// Infinite map: the spatial grid is a 32x32 window that wraps (cell = floor
+// coord & 31). Two enemies 2048 px apart share a bucket, which only costs an
+// extra distance check; every query still tests real distance.
+const GRID_W = 32;
+const GRID_H = 32;
+const GM = 31;
+/** Enemies farther than this from the player get moved back to the spawn ring. */
+const RECYCLE_DIST = 820;
+const RECYCLE_DIST2 = RECYCLE_DIST * RECYCLE_DIST;
+const GOLD_CHANCE: Partial<Record<EnemyKind, number>> = { thrall: 0.12, stalker: 0.2, hexer: 0.45 };
+
+export class SurvivorsSim {
+  readonly cls: ClassDef;
+  readonly move: MovementDef;
+  readonly base: RunStats;
+  readonly rand: () => number;
+  readonly starters: string[];
+
+  state: RunState = 'playing';
+  time = 0;
+  input: SimInput = { mx: 0, my: 0, dash: false };
+
+  // player
+  px = RUN.arenaW / 2;
+  py = RUN.arenaH / 2;
+  faceX = 1;
+  faceY = 0;
+  hp: number;
+  maxHp: number;
+  speedMul = 1;
+  magnetMul = 1;
+  damageMul = 1;
+  hurtFlash = 0;
+  dashCd = 0;
+  dashTime = 0;
+  invuln = 0;
+  dashDx = 0;
+  dashDy = 0;
+  private dashHit = new Set<number>();
+  /** Battle Shout buff seconds left. */
+  shoutBuff = 0;
+  rerolls: number;
+  rerollsUsed = 0;
+  /** Seconds left on the player's attack pose (renderer only). */
+  castFlash = 0;
+  /** Gold picked up this run (paid out at run end). */
+  goldFound = 0;
+  readonly enhancers: Set<string>;
+  private ironCd = 0;
+  private castCount = 0;
+  private fissureAcc = 0;
+  private blasts: number[] = []; // x, y, damage triples (deferred explosions)
+  private blastsSpare: number[] = [];
+
+  level = 1;
+  xp = 0;
+  xpNext = xpToNext(1);
+  pendingLevels = 0;
+  choices: Choice[] = [];
+
+  abilities: OwnedAbility[] = [];
+  passives: Record<string, number> = {};
+  synergies = new Set<string>();
+  newSynergies: string[] = [];
+
+  enemies: Enemy[] = [];
+  gems: Gem[] = [];
+  shots: Shot[] = [];
+  zones: Zone[] = [];
+  fx: Fx[] = [];
+  texts: DamageText[] = [];
+
+  private enemyPool: Enemy[] = [];
+  private gemPool: Gem[] = [];
+  private shotPool: Shot[] = [];
+  private zonePool: Zone[] = [];
+  private fxPool: Fx[] = [];
+  private textPool: DamageText[] = [];
+
+  private spawnAcc = 0;
+  private nextId = 1;
+  wardenSpawned = false;
+  warden: Enemy | null = null;
+  // act timeline
+  readonly act: ActDefinition;
+  private timelineIdx = 0;
+  /** Elites alive right now (for nameplates / HUD). */
+  elitesAlive: Enemy[] = [];
+  elitesKilled = 0;
+  chests: Chest[] = [];
+  /** Gear Chests picked up this run (opened at run end). */
+  chestsFound = 0;
+  /** Talent Essence picked up this run (paid out at run end). */
+  talentFound = 0;
+  /** Announcements for the HUD; it shifts them off. */
+  banners: SimBanner[] = [];
+  /** Timeline events that already fired (tests, debugging). */
+  firedEvents: ActEvent[] = [];
+  private randomHandlers: Partial<Record<RandomEventKind, RandomEventHandler>> = {};
+  stats: RunSummary = { kills: 0, damageDealt: 0, time: 0, level: 1 };
+
+  private cells: Enemy[][] = Array.from({ length: GRID_W * GRID_H }, () => [] as Enemy[]);
+  private usedCells = new Int32Array(GRID_W * GRID_H);
+  private gridUsed = 0;
+  private queryOut: Enemy[] = [];
+  private scratch: Enemy[] = [];
+
+  constructor(opts: SimOptions = {}) {
+    this.cls = CLASSES[opts.classId ?? 'warrior'];
+    this.move = MOVEMENT[this.cls.movement];
+    this.rand = rng(opts.seed ?? 1);
+    this.base = computeRunStats(this.cls, ...(opts.bonuses ?? []));
+    this.maxHp = this.base.maxHp;
+    this.hp = this.maxHp;
+    this.rerolls = this.base.rerolls + Math.max(0, opts.rerollTokens ?? 0);
+    this.enhancers = new Set(opts.enhancers ?? []);
+    this.act = ACTS[opts.actId ?? 'prison'];
+    const picked = (opts.starters ?? this.cls.starters.slice(0, 2)).filter((id) => this.cls.starters.includes(id as never));
+    this.starters = picked.length === 2 ? picked : this.cls.starters.slice(0, 2);
+    for (const id of this.starters) this.addAbility(id);
+  }
+
+  // ------------------------------------------------------------- abilities
+
+  private addAbility(id: string): void {
+    const def = ABILITIES[id];
+    const a: OwnedAbility = { def, level: 1, cd: 0.4 + this.abilities.length * 0.3, damage: 0, cooldown: 0, range: 0, arc: 0, count: 0, pierce: 0, duration: 0, radius: 0, rankBonus: false };
+    this.abilities.push(a);
+    this.recompute(a);
+  }
+
+  private recompute(a: OwnedAbility): void {
+    const d = a.def;
+    let damage = d.damage;
+    let cooldown = d.cooldown;
+    let range = d.range;
+    let arc = d.arc ?? 0;
+    let count = d.count ?? 1;
+    let pierce = d.pierce ?? 0;
+    let duration = d.duration ?? 0;
+    let radius = d.radius ?? 0;
+    let rankBonus = false;
+    const effects = ABILITY_LEVEL_EFFECTS[d.id] ?? [];
+    for (let i = 0; i < a.level - 1 && i < effects.length; i++) {
+      const e = effects[i];
+      if (e.damage) damage *= e.damage;
+      if (e.cooldown) cooldown *= e.cooldown;
+      if (e.range) range *= e.range;
+      if (e.arc) arc *= e.arc;
+      if (e.radius) radius *= e.radius;
+      if (e.duration) duration *= e.duration;
+      if (e.count) count += e.count;
+      if (e.pierce) pierce += e.pierce;
+      if (e.rankBonus) rankBonus = true;
+    }
+    if (d.id === 'heroicStrike' && this.synergies.has('sweepingStrikes')) cooldown *= 0.75;
+    a.damage = damage;
+    a.cooldown = cooldown;
+    a.range = range;
+    a.arc = arc;
+    a.count = count;
+    a.pierce = pierce;
+    a.duration = duration;
+    a.radius = radius;
+    a.rankBonus = rankBonus;
+  }
+
+  abilityLevel(id: string): number {
+    for (const a of this.abilities) if (a.def.id === id) return a.level;
+    return 0;
+  }
+
+  get haste(): number {
+    return this.base.haste + (this.shoutBuff > 0 ? 0.25 : 0);
+  }
+
+  get mastery(): number {
+    return this.base.mastery;
+  }
+
+  /** Status durations (burn, chill, bleed, stun) scale with Mastery. */
+  private potency(sec: number): number {
+    return sec * (1 + this.base.mastery);
+  }
+
+  private checkSynergies(): void {
+    for (const s of SYNERGIES) {
+      if (this.synergies.has(s.id)) continue;
+      if (this.abilityLevel(s.pair[0]) >= MAX_ABILITY_LEVEL && this.abilityLevel(s.pair[1]) >= MAX_ABILITY_LEVEL) {
+        this.synergies.add(s.id);
+        this.newSynergies.push(s.id);
+        for (const a of this.abilities) this.recompute(a);
+        this.pushFx('synergy', this.px, this.py, 0, 0, 160, s.color, 0.9);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------- level up
+
+  /** Abilities that may still be drafted: unpicked starter + class extras. */
+  draftPool(): string[] {
+    return [...this.cls.starters.filter((id) => !this.starters.includes(id)), ...this.cls.extras];
+  }
+
+  private wouldComplete(id: string, toLevel: number): string | undefined {
+    if (toLevel < MAX_ABILITY_LEVEL) return undefined;
+    for (const s of SYNERGIES) {
+      if (this.synergies.has(s.id) || !s.pair.includes(id)) continue;
+      const other = s.pair[0] === id ? s.pair[1] : s.pair[0];
+      if (this.abilityLevel(other) >= MAX_ABILITY_LEVEL) return s.name;
+    }
+    return undefined;
+  }
+
+  private hintFor(id: string): string | undefined {
+    const ownedIds = new Set(this.abilities.map((a) => a.def.id));
+    for (const s of SYNERGIES) {
+      if (this.synergies.has(s.id) || !s.pair.includes(id)) continue;
+      const other = s.pair[0] === id ? s.pair[1] : s.pair[0];
+      if (ownedIds.has(other) || this.abilities.length < MAX_ABILITIES) return `${s.name} with ${ABILITIES[other].name}`;
+    }
+    return undefined;
+  }
+
+  buildChoices(): Choice[] {
+    const pool: Choice[] = [];
+    const ownedIds = new Set(this.abilities.map((a) => a.def.id));
+    for (const a of this.abilities) {
+      if (a.level >= MAX_ABILITY_LEVEL) continue;
+      const to = a.level + 1;
+      pool.push({
+        type: 'upgrade', id: a.def.id, name: a.def.name, glyph: a.def.glyph, color: a.def.color, level: to,
+        text: a.def.levelText[to - 2] ?? 'Stronger',
+        completesSynergy: this.wouldComplete(a.def.id, to),
+        synergyHint: this.hintFor(a.def.id),
+      });
+    }
+    if (this.abilities.length < MAX_ABILITIES) {
+      for (const id of this.draftPool()) {
+        if (ownedIds.has(id)) continue;
+        const d = ABILITIES[id];
+        pool.push({ type: 'unlock', id, name: d.name, glyph: d.glyph, color: d.color, level: 1, text: d.description, synergyHint: this.hintFor(id) });
+      }
+    }
+    for (const id of Object.keys(PASSIVES)) {
+      const lv = this.passives[id] ?? 0;
+      if (lv >= MAX_PASSIVE_LEVEL) continue;
+      const p = PASSIVES[id];
+      pool.push({ type: 'passive', id, name: p.name, glyph: p.glyph, color: p.color, level: lv + 1, text: p.description });
+    }
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(this.rand() * (i + 1));
+      const t = pool[i];
+      pool[i] = pool[j];
+      pool[j] = t;
+    }
+    // A synergy-completing pick is always offered when one exists.
+    const syn = pool.findIndex((c) => c.completesSynergy);
+    if (syn > 2) {
+      const t = pool[0];
+      pool[0] = pool[syn];
+      pool[syn] = t;
+    }
+    const out = pool.slice(0, 3);
+    if (out.length === 0) out.push({ type: 'heal', id: 'heal', name: 'Second Wind', glyph: '+', color: '#5cd675', level: 0, text: 'Heal 40 health.' });
+    return out;
+  }
+
+  /** Spend a reroll token to redraw the current level-up cards. */
+  reroll(): boolean {
+    if (this.state !== 'levelup' || this.rerolls <= 0) return false;
+    this.rerolls--;
+    this.rerollsUsed++;
+    this.choices = this.buildChoices();
+    return true;
+  }
+
+  choose(index: number): void {
+    if (this.state !== 'levelup') return;
+    const c = this.choices[index];
+    if (!c) return;
+    if (c.type === 'unlock') this.addAbility(c.id);
+    else if (c.type === 'upgrade') {
+      const a = this.abilities.find((x) => x.def.id === c.id);
+      if (a) {
+        a.level = Math.min(MAX_ABILITY_LEVEL, a.level + 1);
+        this.recompute(a);
+      }
+    } else if (c.type === 'passive') {
+      const lv = (this.passives[c.id] = (this.passives[c.id] ?? 0) + 1);
+      if (c.id === 'vitality') {
+        this.maxHp += 20;
+        this.hp = Math.min(this.maxHp, this.hp + 20);
+      } else if (c.id === 'swiftness') this.speedMul = 1 + 0.08 * lv;
+      else if (c.id === 'greed') this.magnetMul = 1 + 0.35 * lv;
+      else if (c.id === 'fury') this.damageMul = 1 + 0.1 * lv;
+    } else if (c.type === 'heal') this.hp = Math.min(this.maxHp, this.hp + 40);
+    this.checkSynergies();
+    this.pendingLevels--;
+    if (this.pendingLevels > 0) this.choices = this.buildChoices();
+    else {
+      this.choices = [];
+      this.state = 'playing';
+    }
+  }
+
+  /** Debug / test helper: grant one level immediately. */
+  grantLevel(): void {
+    this.gainXp(this.xpNext - this.xp);
+  }
+
+  /** Test helper: own `id` at `level` (adds it if missing) and re-check synergies. */
+  setAbilityLevel(id: string, level: number): void {
+    let a = this.abilities.find((x) => x.def.id === id);
+    if (!a) {
+      this.addAbility(id);
+      a = this.abilities[this.abilities.length - 1];
+    }
+    a.level = Math.max(1, Math.min(MAX_ABILITY_LEVEL, level));
+    this.recompute(a);
+    this.checkSynergies();
+  }
+
+  private gainXp(v: number): void {
+    this.xp += v;
+    while (this.xp >= this.xpNext) {
+      this.xp -= this.xpNext;
+      this.level++;
+      this.stats.level = this.level;
+      this.xpNext = xpToNext(this.level);
+      this.pendingLevels++;
+    }
+    if (this.pendingLevels > 0 && this.state === 'playing') {
+      this.state = 'levelup';
+      this.choices = this.buildChoices();
+    }
+  }
+
+  // ------------------------------------------------------------- pools
+
+  pushFx(kind: FxKind, x: number, y: number, angle: number, arc: number, radius: number, color: string, life: number, x2 = 0, y2 = 0): void {
+    if (this.fx.length > 90) return;
+    const f = this.fxPool.pop() ?? ({} as Fx);
+    f.kind = kind; f.x = x; f.y = y; f.x2 = x2; f.y2 = y2; f.angle = angle; f.arc = arc; f.radius = radius; f.color = color; f.life = life; f.maxLife = life; f.alive = true;
+    this.fx.push(f);
+  }
+
+  private pushText(x: number, y: number, value: number, crit: boolean): void {
+    if (this.texts.length > 48) return;
+    const t = this.textPool.pop() ?? ({} as DamageText);
+    t.x = x + (this.rand() - 0.5) * 10; t.y = y; t.value = Math.round(value); t.label = String(t.value); t.life = 0.6; t.crit = crit; t.alive = true;
+    this.texts.push(t);
+  }
+
+  spawnEnemy(kind: EnemyKind, x: number, y: number): Enemy {
+    const def = ENEMIES[kind];
+    const e = this.enemyPool.pop() ?? newEnemy();
+    const scale = def.boss ? 1 : 1 + RUN.hpScalePerMinute * (this.time / 60);
+    e.id = this.nextId++; e.kind = kind; e.boss = !!def.boss; e.x = x; e.y = y; e.kx = 0; e.ky = 0;
+    e.maxHp = def.hp * scale; e.hp = e.maxHp; e.radius = def.radius; e.speed = def.speed;
+    e.contactCd = 0; e.shotCd = (def.shotCooldown ?? 0) * (0.5 + this.rand());
+    e.chill = 0; e.freeze = 0; e.stun = 0; e.armorBreak = 0;
+    e.burnDps = 0; e.burn = 0; e.bleedStacks = 0; e.bleedDps = 0; e.bleed = 0; e.dotTick = 0.5;
+    e.flash = 0; e.attackCd = 3; e.telegraph = 0; e.tx = 0; e.ty = 0;
+    e.elite = false; e.eliteId = ''; e.affix = ''; e.dmgMul = 1;
+    e.stunMul = def.boss ? 0.3 : 1; e.slowMul = def.boss ? 0.5 : 1; e.kbMul = def.boss ? 0 : 1; e.alive = true;
+    this.enemies.push(e);
+    return e;
+  }
+
+  private dropGem(x: number, y: number, value: number): void {
+    if (value <= 0) return;
+    if (this.gems.length > 220) {
+      this.gems[(this.rand() * this.gems.length) | 0].value += value;
+      return;
+    }
+    const g = this.gemPool.pop() ?? ({} as Gem);
+    g.x = x; g.y = y; g.value = value; g.pulled = false; g.alive = true;
+    this.gems.push(g);
+  }
+
+  private fireShot(kind: ShotKind, x: number, y: number, dx: number, dy: number, speed: number, damage: number, life: number, pierce: number, friendly: boolean, windup = 0, radius = 0, aux = 0): void {
+    if (this.shots.length > 180) return;
+    const s = this.shotPool.pop() ?? ({} as Shot);
+    s.kind = kind; s.x = x; s.y = y; s.vx = dx * speed; s.vy = dy * speed; s.damage = damage; s.life = life; s.pierce = pierce; s.friendly = friendly;
+    s.windup = windup; s.radius = radius; s.aux = aux; s.aux2 = 0.6; s.hitMask = -1; s.alive = true;
+    this.shots.push(s);
+  }
+
+  private addZone(kind: ZoneKind, x: number, y: number, radius: number, dps: number, life: number): void {
+    if (this.zones.length > 60) return;
+    const z = this.zonePool.pop() ?? ({} as Zone);
+    z.kind = kind; z.x = x; z.y = y; z.radius = radius; z.dps = dps; z.life = life; z.maxLife = life; z.tick = 0; z.alive = true;
+    this.zones.push(z);
+  }
+
+  // ------------------------------------------------------------- spatial
+
+  private rebuildGrid(): void {
+    for (let i = 0; i < this.gridUsed; i++) this.cells[this.usedCells[i]].length = 0;
+    this.gridUsed = 0;
+    for (const e of this.enemies) {
+      const idx = (Math.floor(e.x / CELL) & GM) * GRID_H + (Math.floor(e.y / CELL) & GM);
+      const b = this.cells[idx];
+      if (b.length === 0) this.usedCells[this.gridUsed++] = idx;
+      b.push(e);
+    }
+  }
+
+  /** Live enemies within r (+ their radius) of x,y. Reuses one array. */
+  query(x: number, y: number, r: number): Enemy[] {
+    const out = this.queryOut;
+    out.length = 0;
+    const pad = r + 40;
+    const x0 = Math.floor((x - pad) / CELL);
+    const x1 = Math.min(x0 + GM, Math.floor((x + pad) / CELL));
+    const y0 = Math.floor((y - pad) / CELL);
+    const y1 = Math.min(y0 + GM, Math.floor((y + pad) / CELL));
+    for (let cx = x0; cx <= x1; cx++) {
+      for (let cy = y0; cy <= y1; cy++) {
+        const b = this.cells[(cx & GM) * GRID_H + (cy & GM)];
+        for (let i = 0; i < b.length; i++) {
+          const e = b[i];
+          if (!e.alive) continue;
+          const dx = e.x - x;
+          const dy = e.y - y;
+          const rr = r + e.radius;
+          if (dx * dx + dy * dy <= rr * rr) out.push(e);
+        }
+      }
+    }
+    return out;
+  }
+
+  /** Copy of a query result that survives the next query() call. */
+  private queryCopy(x: number, y: number, r: number): Enemy[] {
+    const src = this.query(x, y, r);
+    const out = this.scratch;
+    out.length = 0;
+    for (const e of src) out.push(e);
+    return out;
+  }
+
+  nearestEnemy(x: number, y: number, maxRange: number, exclude?: Set<number>): Enemy | null {
+    let best: Enemy | null = null;
+    let bestD = maxRange * maxRange;
+    for (const e of this.enemies) {
+      if (!e.alive || (exclude && exclude.has(e.id))) continue;
+      const dx = e.x - x;
+      const dy = e.y - y;
+      const d = dx * dx + dy * dy;
+      if (d < bestD) {
+        bestD = d;
+        best = e;
+      }
+    }
+    return best;
+  }
+
+  // ------------------------------------------------------------- damage
+
+  /**
+   * Deal damage. `synergy` applies Mastery and synergy bonuses; `forceCrit`
+   * always crits (Ice Lance vs chilled).
+   */
+  hurtEnemy(e: Enemy, dmg: number, synergy = false, forceCrit = false, showText = true): void {
+    if (!e.alive) return;
+    const crit = forceCrit || this.rand() < this.base.crit;
+    let amount = dmg * this.damageMul * this.base.damageMul * (this.shoutBuff > 0 ? 1.15 : 1);
+    if (crit) amount *= RUN.critMultiplier + Math.max(0, this.base.crit - 0.5);
+    if (synergy) amount *= (1 + this.base.mastery) * this.base.synergyMul;
+    if (e.armorBreak > 0) amount *= 1.25;
+    e.hp -= amount;
+    e.flash = 0.1;
+    this.stats.damageDealt += amount;
+    if (showText) this.pushText(e.x, e.y - e.radius, amount, crit);
+    if (e.hp <= 0) {
+      if (synergy && this.enhancers.has('executionersOath')) this.dashCd = Math.max(0, this.dashCd - 0.5);
+      this.killEnemy(e);
+    }
+  }
+
+  private chillEnemy(e: Enemy, sec: number): void {
+    e.chill = Math.max(e.chill, this.potency(sec) * e.slowMul);
+  }
+
+  private stunEnemy(e: Enemy, sec: number): void {
+    e.stun = Math.max(e.stun, this.potency(sec) * e.stunMul);
+  }
+
+  private freezeEnemy(e: Enemy, sec: number): void {
+    if (e.boss || e.elite) {
+      this.chillEnemy(e, sec * 2);
+      return;
+    }
+    e.freeze = Math.max(e.freeze, this.potency(sec));
+    e.chill = Math.max(e.chill, e.freeze + 1);
+  }
+
+  private burnEnemy(e: Enemy, dps: number, sec: number): void {
+    e.burnDps = Math.max(e.burnDps, dps);
+    e.burn = Math.max(e.burn, this.potency(sec));
+  }
+
+  private bleedEnemy(e: Enemy, dps: number, sec: number): void {
+    e.bleedStacks = Math.min(5, e.bleedStacks + 1);
+    e.bleedDps = dps;
+    e.bleed = this.potency(sec);
+  }
+
+  private killEnemy(e: Enemy): void {
+    e.alive = false;
+    this.stats.kills++;
+    if (e.kind === 'warden') {
+      this.state = 'won';
+      this.stats.time = this.time;
+      return;
+    }
+    if (e.elite) {
+      this.killElite(e);
+      return;
+    }
+    this.dropGem(e.x, e.y, ENEMIES[e.kind].xp);
+    const gc = GOLD_CHANCE[e.kind] ?? 0;
+    if (this.rand() < gc) this.goldFound += 1 + (e.kind === 'hexer' ? 1 : 0);
+    // Cinderheart: queue (never recurse into queries mid-iteration)
+    if (e.burn > 0 && this.enhancers.has('cinderheart') && this.blasts.length < 30) this.blasts.push(e.x, e.y, e.maxHp * 0.35);
+  }
+
+  private hurtPlayer(dmg: number): void {
+    if (this.invuln > 0 || this.devGod || this.state !== 'playing') return;
+    this.hp -= dmg * (1 - this.base.defense);
+    this.hurtFlash = 0.18;
+    if (this.enhancers.has('ironBastion') && this.ironCd <= 0 && this.hp > 0) {
+      this.ironCd = 3;
+      this.blasts.push(this.px, this.py, -20); // negative = mini Thunder Clap
+    }
+    if (this.hp <= 0) {
+      this.hp = 0;
+      this.state = 'dead';
+      this.stats.time = this.time;
+    }
+  }
+
+  // ------------------------------------------------------------- casting
+
+  private angleTo(e: Enemy): number {
+    const ang = Math.atan2(e.y - this.py, e.x - this.px);
+    this.faceX = Math.cos(ang);
+    this.faceY = Math.sin(ang);
+    return ang;
+  }
+
+  /** Damage every enemy within a cone. Returns how many were hit. */
+  private hitCone(range: number, ang: number, arc: number, dmg: number, onHit?: (e: Enemy) => void, synergy = false): number {
+    const hits = this.queryCopy(this.px, this.py, range);
+    let n = 0;
+    for (const e of hits) {
+      const ea = Math.atan2(e.y - this.py, e.x - this.px);
+      let diff = Math.abs(ea - ang);
+      if (diff > Math.PI) diff = Math.PI * 2 - diff;
+      if (diff > arc) continue;
+      n++;
+      if (onHit) onHit(e);
+      this.hurtEnemy(e, dmg, synergy);
+    }
+    return n;
+  }
+
+  private cast(a: OwnedAbility): boolean {
+    const d = a.def;
+    switch (d.kind) {
+      case 'nova': {
+        const hits = this.queryCopy(this.px, this.py, a.range);
+        if (hits.length === 0) return false;
+        const frost = d.id === 'frostNova';
+        for (const e of hits) {
+          if (frost && a.rankBonus) this.freezeEnemy(e, 0.8);
+          else this.chillEnemy(e, a.duration);
+          if (!frost && a.rankBonus) this.stunEnemy(e, 0.3);
+          this.hurtEnemy(e, a.damage);
+        }
+        this.pushFx('nova', this.px, this.py, 0, 0, a.range, d.color, 0.35);
+        return true;
+      }
+      case 'shout': {
+        const hits = this.queryCopy(this.px, this.py, a.range);
+        if (hits.length === 0) return false;
+        for (const e of hits) {
+          e.armorBreak = Math.max(e.armorBreak, 3);
+          this.hurtEnemy(e, a.damage);
+        }
+        this.shoutBuff = a.duration;
+        this.pushFx('shout', this.px, this.py, 0, 0, a.range, d.color, 0.5);
+        return true;
+      }
+      case 'trail': {
+        // Drops a patch only while moving.
+        if (Math.sqrt(this.input.mx * this.input.mx + this.input.my * this.input.my) < 0.2 && this.dashTime <= 0) return false;
+        this.addZone('pyre', this.px, this.py, a.radius, a.damage, a.duration);
+        return true;
+      }
+      default:
+        break;
+    }
+
+    // Targeted abilities
+    const reach = d.kind === 'strike' || d.kind === 'cone' ? a.range + 30 : 380;
+    const target = this.nearestEnemy(this.px, this.py, reach);
+    if (!target) return false;
+    const ang = this.angleTo(target);
+
+    switch (d.kind) {
+      case 'strike': {
+        const tx = target.x;
+        const ty = target.y;
+        if (this.synergies.has('sweepingStrikes')) {
+          // crimson crescent: long cone, execute under 30%
+          const reachS = a.range * 1.8;
+          this.hitCone(reachS, ang, 0.9, a.damage, undefined, true);
+          const low = this.queryCopy(this.px, this.py, reachS);
+          for (const e of low) if (e.hp < e.maxHp * 0.3) this.hurtEnemy(e, a.damage, true, false, false);
+          this.pushFx('crescent', this.px, this.py, ang, 0.9, reachS, '#ff4d4d', 0.3);
+        } else {
+          this.hurtEnemy(target, a.damage);
+          const splash = this.queryCopy(tx, ty, a.radius);
+          for (const e of splash) if (e !== target) this.hurtEnemy(e, a.damage * 0.4);
+          this.pushFx('arc', this.px, this.py, ang, a.arc, a.range, d.color, 0.18);
+        }
+        if (this.synergies.has('colossusSmash')) {
+          const r = 100;
+          const slam = this.queryCopy(tx, ty, r);
+          for (const e of slam) {
+            e.armorBreak = Math.max(e.armorBreak, this.potency(4));
+            this.stunEnemy(e, 0.8);
+            this.hurtEnemy(e, a.damage * 0.6, true);
+          }
+          this.pushFx('nova', tx, ty, 0, 0, r, '#ffe08a', 0.3);
+        }
+        return true;
+      }
+      case 'cone': {
+        if (d.id === 'rend') {
+          const dur = a.duration;
+          const dmg = a.damage;
+          this.hitCone(a.range, ang, a.arc, dmg, (e) => this.bleedEnemy(e, dmg * 0.5, dur));
+          this.pushFx('arc', this.px, this.py, ang, a.arc, a.range, d.color, 0.25);
+          return true;
+        }
+        // Cleave: knockback; Seismic Shatter detonates slowed foes.
+        const seismic = this.synergies.has('seismicShatter');
+        const toShatter: Array<[number, number]> = [];
+        this.hitCone(a.range, ang, a.arc, a.damage, (e) => {
+          if (e.kbMul > 0) {
+            e.kx += Math.cos(ang) * 160 * e.kbMul;
+            e.ky += Math.sin(ang) * 160 * e.kbMul;
+          }
+          if (seismic && e.chill > 0 && toShatter.length < 6) toShatter.push([e.x, e.y]);
+        });
+        for (const [sx, sy] of toShatter) {
+          const ring = this.queryCopy(sx, sy, 64);
+          for (const e of ring) this.hurtEnemy(e, a.damage * 0.7, true);
+          this.pushFx('nova', sx, sy, 0, 0, 64, '#c9a36a', 0.25);
+        }
+        this.pushFx('arc', this.px, this.py, ang, a.arc, a.range, d.color, 0.22);
+        return true;
+      }
+      case 'axe': {
+        this.spread(a.count, ang, 0.22, (dx, dy) => this.fireShot('axe', this.px, this.py, dx, dy, d.range, a.damage, 1.1, a.pierce, true));
+        return true;
+      }
+      case 'fireball': {
+        this.spread(a.count, ang, 0.18, (dx, dy) => this.fireShot('fireball', this.px, this.py, dx, dy, d.range, a.damage, 1.4, 0, true, 0, a.radius, a.duration));
+        return true;
+      }
+      case 'orb': {
+        this.spread(a.count, ang, 0.5, (dx, dy) => this.fireShot('orb', this.px, this.py, dx, dy, d.range, a.damage, a.duration, 9999, true, 0, a.radius, 0));
+        return true;
+      }
+      case 'lance': {
+        this.spread(a.count, ang, 0.12, (dx, dy) => this.fireShot('lance', this.px, this.py, dx, dy, d.range, a.damage, 0.9, a.pierce, true));
+        return true;
+      }
+      case 'chain': {
+        const hit = new Set<number>();
+        let cur: Enemy | null = target;
+        let fx = this.px;
+        let fy = this.py;
+        let jumps = a.count;
+        while (cur && jumps-- > 0) {
+          hit.add(cur.id);
+          this.pushFx('bolt', fx, fy, 0, 0, 0, d.color, 0.16, cur.x, cur.y);
+          fx = cur.x;
+          fy = cur.y;
+          this.hurtEnemy(cur, a.damage);
+          cur = this.nearestEnemy(fx, fy, a.radius, hit);
+        }
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  private spread(n: number, ang: number, step: number, fire: (dx: number, dy: number) => void): void {
+    for (let i = 0; i < n; i++) {
+      const off = (i - (n - 1) / 2) * step;
+      fire(Math.cos(ang + off), Math.sin(ang + off));
+    }
+  }
+
+  private tryDash(): void {
+    if (this.dashCd > 0 || this.dashTime > 0) return;
+    let dx = this.input.mx;
+    let dy = this.input.my;
+    const len = Math.sqrt(dx * dx + dy * dy);
+    if (len < 0.2) {
+      dx = this.faceX;
+      dy = this.faceY;
+    } else {
+      dx /= len;
+      dy /= len;
+    }
+    const m = this.move;
+    this.dashCd = m.cooldown * this.base.dashCdMul;
+    this.invuln = m.invuln;
+    this.faceX = dx;
+    this.faceY = dy;
+    if (m.id === 'blink') {
+      const ox = this.px;
+      const oy = this.py;
+      const dist = m.distance * this.base.dashRangeMul;
+      this.px = this.clampX(this.px + dx * dist);
+      this.py = this.clampY(this.py + dy * dist);
+      // frost afterimage at the origin
+      this.rebuildGrid();
+      const hits = this.queryCopy(ox, oy, m.width);
+      for (const e of hits) {
+        this.chillEnemy(e, m.control);
+        this.hurtEnemy(e, m.damage);
+      }
+      this.pushFx('blink', ox, oy, 0, 0, m.width, m.color, 0.5, this.px, this.py);
+      if (this.enhancers.has('rimeblink')) {
+        const at = this.queryCopy(this.px, this.py, 110);
+        for (const e of at) {
+          this.chillEnemy(e, 2);
+          this.hurtEnemy(e, 20);
+        }
+        this.pushFx('nova', this.px, this.py, 0, 0, 110, '#9fdcff', 0.35);
+      }
+      return;
+    }
+    this.dashDx = dx;
+    this.dashDy = dy;
+    this.dashTime = m.duration;
+    this.dashHit.clear();
+    this.pushFx('dash', this.px, this.py, Math.atan2(dy, dx), 0, m.distance, m.color, m.duration + 0.15);
+  }
+
+  // infinite map: no walls, so these are identity (kept so movement code
+  // has one place to add obstacles later)
+  private clampX(x: number): number {
+    return x;
+  }
+
+  private clampY(y: number): number {
+    return y;
+  }
+
+  // ------------------------------------------------------------- spawning
+
+  /** Weighted pick from the current wave's mix (data/acts.ts). */
+  private pickKind(): EnemyKind {
+    const mix = waveAt(this.act, this.time).mix;
+    let total = 0;
+    for (const k in mix) total += mix[k as EnemyKind] ?? 0;
+    let r = this.rand() * total;
+    for (const k in mix) {
+      r -= mix[k as EnemyKind] ?? 0;
+      if (r < 0) return k as EnemyKind;
+    }
+    return 'thrall';
+  }
+
+  // ------------------------------------------------------------- dev tools
+  /** Dev menu: player takes no damage. */
+  devGod = false;
+
+  /** Dev menu: jump the run clock (timeline events up to `t` fire next step). */
+  devJumpTo(t: number): void {
+    this.time = Math.max(this.time, t - 0.01);
+  }
+
+  /** Dev menu: kill every non-boss enemy on the field (with drops). */
+  devKillAll(): void {
+    for (const e of this.enemies.slice()) if (e.alive && !e.boss) this.killEnemy(e);
+  }
+
+  devHeal(): void {
+    this.hp = this.maxHp;
+  }
+
+  /** Dev menu: raise every owned ability to max level (synergies unlock). */
+  devMaxAbilities(): void {
+    for (const a of this.abilities.slice()) this.setAbilityLevel(a.def.id, MAX_ABILITY_LEVEL);
+  }
+
+  /** Dev menu: gain levels. Each level's pick is random (autoPick) or left to the player. */
+  devAddLevels(n: number, autoPick: boolean): void {
+    for (let i = 0; i < n; i++) {
+      this.grantLevel();
+      if (autoPick) while (this.state === 'levelup' && this.choices.length) this.choose((this.rand() * this.choices.length) | 0);
+    }
+  }
+
+  /** Dev menu: apply any level-up choice directly (passives, heals, unlocks). */
+  devApply(type: Choice['type'], id: string): void {
+    const prev = this.state;
+    const prevChoices = this.choices;
+    const prevPending = this.pendingLevels;
+    this.state = 'levelup';
+    this.pendingLevels = 1;
+    this.choices = [{ type, id, name: id, glyph: '', color: '', level: 0, text: '' }];
+    this.choose(0);
+    this.state = prev;
+    this.choices = prevChoices;
+    this.pendingLevels = prevPending;
+  }
+
+  /** Dev menu: spawn `count` of any enemy kind on the spawn ring. */
+  devSpawn(kind: EnemyKind, count: number): void {
+    for (let i = 0; i < count && this.enemies.length < RUN.maxEnemies; i++) {
+      const [x, y] = this.spawnPoint();
+      const e = this.spawnEnemy(kind, x, y);
+      if (ENEMIES[kind].boss) this.warden = e;
+    }
+  }
+
+  /** Current wave (for the HUD). */
+  get wave() {
+    return waveAt(this.act, this.time);
+  }
+
+  /** Chunk 6 hook: register what a random timeline event does. */
+  onRandomEvent(kind: RandomEventKind, handler: RandomEventHandler): void {
+    this.randomHandlers[kind] = handler;
+  }
+
+  /** Fire every timeline event whose time has come, in order. */
+  private stepTimeline(): void {
+    const tl = this.act.timeline;
+    while (this.timelineIdx < tl.length && this.time >= tl[this.timelineIdx].at) {
+      const ev = tl[this.timelineIdx++];
+      this.firedEvents.push(ev);
+      if (ev.type === 'elite') this.spawnElite(this.act.elites[ev.elite]);
+      else if (ev.type === 'boss') {
+        this.wardenSpawned = true;
+        const [x, y] = this.spawnPoint();
+        this.warden = this.spawnEnemy(ev.boss, x, y);
+        this.banners.push({ text: ENEMIES[ev.boss].name.toUpperCase(), sub: 'The final guard awakens', color: '#eb5757' });
+      } else if (ev.type === 'random') {
+        const h = this.randomHandlers[ev.kind];
+        if (h && this.rand() < ev.chance) h(this, ev);
+      }
+    }
+  }
+
+  /** Spawn a named Champion with one random affix from the act's pool. */
+  spawnElite(def: EliteDef, affix?: AffixId): Enemy {
+    const pool = this.act.affixPool;
+    const af = AFFIXES[affix ?? pool[(this.rand() * pool.length) | 0]];
+    const [x, y] = this.spawnPoint();
+    const e = this.spawnEnemy(def.base, x, y);
+    e.elite = true;
+    e.eliteId = def.id;
+    e.affix = af.id;
+    e.maxHp *= def.hpMul * (af.hpMul ?? 1);
+    e.hp = e.maxHp;
+    e.speed *= def.speedMul * (af.speedMul ?? 1);
+    e.radius *= def.radiusMul;
+    e.dmgMul = def.damageMul * (af.damageMul ?? 1);
+    e.stunMul = ELITE_RULES.stunMul * (af.ccMul ?? 1);
+    e.slowMul = ELITE_RULES.slowMul * (af.ccMul ?? 1);
+    e.kbMul = af.unstoppable ? 0 : ELITE_RULES.knockbackMul;
+    e.attackCd = af.burst ? af.burst.cooldown : 3;
+    this.elitesAlive.push(e);
+    this.banners.push({ text: 'ELITE INCOMING', sub: `${def.name} · ${af.name}`, color: def.color });
+    return e;
+  }
+
+  /** Elite (or any future champion) definition behind an enemy. */
+  eliteDef(e: Enemy): EliteDef | undefined {
+    return e.elite ? this.act.elites[e.eliteId] : undefined;
+  }
+
+  private killElite(e: Enemy): void {
+    const def = this.act.elites[e.eliteId];
+    this.dropGem(e.x, e.y, def?.xp ?? 20);
+    this.goldFound += ELITE_RULES.gold;
+    this.talentFound += ELITE_RULES.talentCluster;
+    this.elitesKilled++;
+    const i = this.elitesAlive.indexOf(e);
+    if (i >= 0) this.elitesAlive.splice(i, 1);
+    this.dropChest(e.x, e.y);
+    this.pushFx('nova', e.x, e.y, 0, 0, 70, def?.color ?? '#e0a040', 0.35);
+  }
+
+  /** Drop a Gear Chest pickup (also used by chunk 6 Mimics / Traders). */
+  dropChest(x: number, y: number): void {
+    this.chests.push({ x, y, alive: true });
+  }
+
+  private stepChests(): void {
+    const r = ELITE_RULES.chestGrabRadius;
+    let n = 0;
+    for (const c of this.chests) {
+      const dx = this.px - c.x;
+      const dy = this.py - c.y;
+      if (dx * dx + dy * dy < r * r) {
+        c.alive = false;
+        this.chestsFound++;
+        this.banners.push({ text: 'GEAR CHEST', sub: 'Opens when the run ends', color: '#e0a040' });
+        continue;
+      }
+      this.chests[n++] = c;
+    }
+    this.chests.length = n;
+  }
+
+  /** Molten affix: telegraphed fire burst around the elite. */
+  private stepMolten(e: Enemy, dt: number, speed: number): number {
+    const b = AFFIXES.molten.burst!;
+    if (e.telegraph > 0) {
+      e.telegraph -= dt;
+      if (e.telegraph <= 0) {
+        const dx = this.px - e.tx;
+        const dy = this.py - e.ty;
+        if (dx * dx + dy * dy < b.radius * b.radius) this.hurtPlayer(b.damage * e.dmgMul);
+        this.pushFx('nova', e.tx, e.ty, 0, 0, b.radius, '#ff7a2e', 0.3);
+      }
+      return speed * 0.3;
+    }
+    e.attackCd -= dt;
+    if (e.attackCd <= 0) {
+      e.attackCd = b.cooldown;
+      e.telegraph = b.telegraph;
+      e.tx = e.x;
+      e.ty = e.y;
+      this.pushFx('slam', e.x, e.y, 0, 0, b.radius, '#ff7a2e', b.telegraph);
+    }
+    return speed;
+  }
+
+  private spawnPoint(): [number, number] {
+    const ang = this.rand() * Math.PI * 2;
+    const dist = 330 + this.rand() * 120;
+    return [this.px + Math.cos(ang) * dist, this.py + Math.sin(ang) * dist];
+  }
+
+  private stepSpawning(dt: number): void {
+    this.stepTimeline();
+    if (this.wardenSpawned) return;
+    this.spawnAcc += dt * spawnRate(this.time) * waveAt(this.act, this.time).spawnMul;
+    while (this.spawnAcc >= 1) {
+      this.spawnAcc -= 1;
+      if (this.enemies.length >= RUN.maxEnemies) {
+        this.spawnAcc = 0;
+        break;
+      }
+      const [x, y] = this.spawnPoint();
+      this.spawnEnemy(this.pickKind(), x, y);
+    }
+  }
+
+  // ------------------------------------------------------------- step
+
+  step(dt = STEP): void {
+    if (this.input.dash) {
+      this.input.dash = false;
+      if (this.state === 'playing') this.tryDash();
+    }
+    if (this.state !== 'playing') return;
+    this.time += dt;
+    this.hurtFlash = Math.max(0, this.hurtFlash - dt);
+    this.dashCd = Math.max(0, this.dashCd - dt);
+    this.invuln = Math.max(0, this.invuln - dt);
+    this.shoutBuff = Math.max(0, this.shoutBuff - dt);
+    this.ironCd = Math.max(0, this.ironCd - dt);
+    this.castFlash = Math.max(0, this.castFlash - dt);
+    this.hp = Math.min(this.maxHp, this.hp + RUN.regenPerSecond * dt);
+
+    // --- player movement
+    if (this.dashTime > 0) {
+      const v = this.move.distance / this.move.duration;
+      this.px = this.clampX(this.px + this.dashDx * v * dt);
+      this.py = this.clampY(this.py + this.dashDy * v * dt);
+      this.dashTime -= dt;
+    } else {
+      let mx = this.input.mx;
+      let my = this.input.my;
+      const len = Math.sqrt(mx * mx + my * my);
+      if (len > 1) {
+        mx /= len;
+        my /= len;
+      }
+      if (len > 0.05) {
+        this.faceX = mx / Math.max(len, 1e-6);
+        this.faceY = my / Math.max(len, 1e-6);
+      }
+      const sp = this.base.speed * this.speedMul;
+      this.px = this.clampX(this.px + mx * sp * dt);
+      this.py = this.clampY(this.py + my * sp * dt);
+    }
+
+    this.stepSpawning(dt);
+    this.rebuildGrid();
+
+    // --- charge collisions
+    if (this.dashTime > 0) {
+      const hits = this.queryCopy(this.px, this.py, this.move.width * this.base.dashRangeMul);
+      if (this.enhancers.has('juggernautsWake')) {
+        this.fissureAcc -= dt;
+        if (this.fissureAcc <= 0) {
+          this.fissureAcc = 0.05;
+          this.addZone('fissure', this.px, this.py, 26, 20, 3);
+        }
+      }
+      for (const e of hits) {
+        if (this.dashHit.has(e.id)) continue;
+        this.dashHit.add(e.id);
+        this.stunEnemy(e, this.move.control);
+        this.hurtEnemy(e, this.move.damage);
+      }
+    }
+
+    // --- auto-cast (Haste shortens every cooldown)
+    const hasteMul = 1 + this.haste;
+    for (const a of this.abilities) {
+      a.cd -= dt * hasteMul;
+      if (a.cd <= 0) {
+        if (this.cast(a)) {
+          a.cd = a.cooldown;
+          this.castFlash = 0.18;
+          // Ley-Conduit: every 4th cast fires again at 70%
+          if (this.enhancers.has('leyConduit') && a.def.kind !== 'trail' && ++this.castCount % 4 === 0) {
+            const d0 = a.damage;
+            a.damage = d0 * 0.7;
+            this.cast(a);
+            a.damage = d0;
+          }
+        } else a.cd = 0.1;
+      }
+    }
+
+    this.stepEnemies(dt);
+    this.stepShots(dt);
+    this.stepZones(dt);
+    this.stepGems(dt);
+    this.stepChests();
+    this.flushBlasts();
+
+    for (const f of this.fx) if (f.alive && (f.life -= dt) <= 0) f.alive = false;
+    for (const t of this.texts) {
+      if (!t.alive) continue;
+      t.y -= 32 * dt;
+      if ((t.life -= dt) <= 0) t.alive = false;
+    }
+    this.compact();
+  }
+
+  private stepEnemies(dt: number): void {
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      e.flash = Math.max(0, e.flash - dt);
+      e.contactCd = Math.max(0, e.contactCd - dt);
+      if (e.chill > 0) e.chill -= dt;
+      if (e.armorBreak > 0) e.armorBreak -= dt;
+
+      // damage over time, ticked twice a second
+      if (e.burn > 0 || e.bleed > 0) {
+        e.dotTick -= dt;
+        if (e.burn > 0) e.burn -= dt;
+        if (e.bleed > 0) e.bleed -= dt;
+        else e.bleedStacks = 0;
+        if (e.dotTick <= 0) {
+          e.dotTick = 0.5;
+          const dot = (e.burn > 0 ? e.burnDps : 0) + (e.bleed > 0 ? e.bleedDps * e.bleedStacks : 0);
+          if (dot > 0) this.hurtEnemy(e, dot * 0.5, false, false, false);
+          if (!e.alive) continue;
+        }
+      }
+
+      // knockback decays
+      if (e.kx !== 0 || e.ky !== 0) {
+        e.x += e.kx * dt;
+        e.y += e.ky * dt;
+        e.kx *= 0.85;
+        e.ky *= 0.85;
+        if (Math.abs(e.kx) + Math.abs(e.ky) < 4) e.kx = e.ky = 0;
+      }
+
+      if (e.freeze > 0) {
+        e.freeze -= dt;
+        continue;
+      }
+      if (e.stun > 0) {
+        e.stun -= dt;
+        continue;
+      }
+
+      const def = ENEMIES[e.kind];
+      const dx = this.px - e.x;
+      const dy = this.py - e.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const nx = dx / dist;
+      const ny = dy / dist;
+      let speed = e.speed * (e.chill > 0 ? 0.5 : 1);
+      let dir = 1;
+
+      if (e.kind === 'hexer') {
+        if (dist < (def.keepMin ?? 0)) dir = -1;
+        else if (dist < (def.keepMax ?? 0)) dir = 0;
+        e.shotCd -= dt;
+        if (e.shotCd <= 0 && dist < 420) {
+          e.shotCd = def.shotCooldown ?? 3;
+          this.fireShot('hex', e.x, e.y, nx, ny, 190, (def.shotDamage ?? 8) * e.dmgMul, 3, 0, false, 0.55);
+        }
+      } else if (e.kind === 'warden') {
+        speed = this.stepWarden(e, dt, speed);
+      }
+      if (e.elite && e.affix === 'molten') speed = this.stepMolten(e, dt, speed);
+
+      // separation
+      let sx = 0;
+      let sy = 0;
+      // Inlined grid walk: calling query() here passed 3 floats per enemy
+      // per step into a non-inlined call, and each one was boxed (garbage).
+      {
+        const ex = e.x;
+        const ey = e.y;
+        const cx0 = Math.floor((ex - 64) / CELL);
+        const cx1 = Math.floor((ex + 64) / CELL);
+        const cy0 = Math.floor((ey - 64) / CELL);
+        const cy1 = Math.floor((ey + 64) / CELL);
+        const cells = this.cells;
+        for (let cx = cx0; cx <= cx1; cx++) {
+          for (let cy = cy0; cy <= cy1; cy++) {
+            const b = cells[(cx & GM) * GRID_H + (cy & GM)];
+            for (let i = 0; i < b.length; i++) {
+              const o = b[i];
+              if (o === e || !o.alive) continue;
+              const ox = ex - o.x;
+              const oy = ey - o.y;
+              const d2 = ox * ox + oy * oy;
+              const min = e.radius + o.radius;
+              if (d2 > 0.0001 && d2 < min * min) {
+                const d = Math.sqrt(d2);
+                const push = (min - d) / min;
+                sx += (ox / d) * push;
+                sy += (oy / d) * push;
+              }
+            }
+          }
+        }
+      }
+      const wantX = nx * dir * speed + sx * 60;
+      const wantY = ny * dir * speed + sy * 60;
+      e.x += wantX * dt;
+      e.y += wantY * dt;
+      // infinite map: stragglers left far behind come back in on the ring
+      // ahead of the player instead of piling up off-screen
+      {
+        const fx = e.x - this.px;
+        const fy = e.y - this.py;
+        if (fx * fx + fy * fy > RECYCLE_DIST2 && !ENEMIES[e.kind].boss) {
+          const ang = this.rand() * Math.PI * 2;
+          const d = 330 + this.rand() * 120;
+          e.x = this.px + Math.cos(ang) * d;
+          e.y = this.py + Math.sin(ang) * d;
+        }
+      }
+
+      // press against the player instead of stacking on top
+      {
+        const ox = e.x - this.px;
+        const oy = e.y - this.py;
+        const min = e.radius + 12;
+        const d2 = ox * ox + oy * oy;
+        if (d2 < min * min && this.dashTime <= 0) {
+          const d = Math.sqrt(d2) || 1;
+          e.x = this.px + (ox / d) * min;
+          e.y = this.py + (oy / d) * min;
+        }
+      }
+
+      if (dist < e.radius + 14 && e.contactCd <= 0) {
+        e.contactCd = RUN.contactCooldown;
+        this.hurtPlayer(def.contactDamage * e.dmgMul);
+        if (e.elite && e.affix === 'vampiric') e.hp = Math.min(e.maxHp, e.hp + e.maxHp * (AFFIXES.vampiric.lifesteal ?? 0));
+      }
+    }
+  }
+
+  private stepWarden(e: Enemy, dt: number, speed: number): number {
+    const enraged = e.hp < e.maxHp * 0.35;
+    if (enraged) speed *= 1.45;
+    if (e.telegraph > 0) {
+      e.telegraph -= dt;
+      if (e.telegraph <= 0) {
+        const r = 110;
+        const ddx = this.px - e.tx;
+        const ddy = this.py - e.ty;
+        if (ddx * ddx + ddy * ddy < r * r) this.hurtPlayer(enraged ? 40 : 30);
+        this.pushFx('nova', e.tx, e.ty, 0, 0, r, '#eb5757', 0.3);
+        if (enraged) {
+          for (let k = 0; k < 10; k++) {
+            const ang = (k / 10) * Math.PI * 2;
+            this.fireShot('hex', e.tx, e.ty, Math.cos(ang), Math.sin(ang), 170, 10, 3, 0, false);
+          }
+        }
+      }
+      return 0;
+    }
+    e.attackCd -= dt;
+    if (e.attackCd <= 0) {
+      e.attackCd = enraged ? 2.6 : 3.8;
+      e.telegraph = enraged ? 0.8 : 1.1;
+      e.tx = this.px;
+      e.ty = this.py;
+      this.pushFx('slam', e.tx, e.ty, 0, 0, 110, '#eb5757', e.telegraph);
+      if (this.enemies.length < RUN.maxEnemies - 6) {
+        for (let k = 0; k < 4; k++) {
+          const [sx, sy] = this.spawnPoint();
+          this.spawnEnemy('thrall', sx, sy);
+        }
+      }
+    }
+    return speed;
+  }
+
+  private explode(x: number, y: number, r: number, dmg: number, color: string, synergy: boolean, burnDps = 0, burnSec = 0): void {
+    const hits = this.queryCopy(x, y, r);
+    for (const e of hits) {
+      if (burnDps > 0) this.burnEnemy(e, burnDps, burnSec);
+      this.hurtEnemy(e, dmg, synergy);
+    }
+    this.pushFx('nova', x, y, 0, 0, r, color, 0.25);
+  }
+
+  private stepShots(dt: number): void {
+    for (const s of this.shots) {
+      if (!s.alive) continue;
+      if (s.windup > 0) {
+        s.windup -= dt;
+        continue;
+      }
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      s.life -= dt;
+      const ox = s.x - this.px;
+      const oy = s.y - this.py;
+      const out = ox * ox + oy * oy > RECYCLE_DIST2;
+      if (s.life <= 0 || out) {
+        if (s.kind === 'orb' && this.synergies.has('glacialSingularity')) {
+          const hits = this.queryCopy(s.x, s.y, 110);
+          for (const e of hits) {
+            this.freezeEnemy(e, 0.6);
+            this.hurtEnemy(e, s.damage * 3, true);
+          }
+          this.pushFx('nova', s.x, s.y, 0, 0, 110, '#8fe3ff', 0.35);
+        }
+        s.alive = false;
+        continue;
+      }
+      if (!s.friendly) {
+        const dx = s.x - this.px;
+        const dy = s.y - this.py;
+        if (dx * dx + dy * dy < 14 * 14) {
+          this.hurtPlayer(s.damage);
+          s.alive = false;
+        }
+        continue;
+      }
+
+      if (s.kind === 'orb') {
+        this.stepOrb(s, dt);
+        continue;
+      }
+
+      const hits = this.query(s.x, s.y, s.kind === 'fireball' ? 10 : 8);
+      let target: Enemy | null = null;
+      for (let i = 0; i < hits.length; i++) {
+        if (hits[i].id !== s.hitMask) {
+          target = hits[i];
+          break;
+        }
+      }
+      if (!target) continue;
+      s.hitMask = target.id;
+
+      if (s.kind === 'fireball') {
+        const chilled = target.chill > 0 || target.freeze > 0;
+        const tx = target.x;
+        const ty = target.y;
+        this.hurtEnemy(target, s.damage);
+        this.explode(tx, ty, s.radius, s.damage * 0.6, '#f27a2e', false, s.damage * 0.3, s.aux);
+        if (chilled && this.synergies.has('thermalShock')) this.explode(tx, ty, s.radius * 1.8, s.damage, '#ff9ee0', true);
+        s.alive = false;
+        continue;
+      }
+
+      if (s.kind === 'lance') {
+        const chilled = target.chill > 0 || target.freeze > 0;
+        this.hurtEnemy(target, s.damage, false, chilled);
+      } else {
+        this.hurtEnemy(target, s.damage);
+        if (s.kind === 'axe' && this.synergies.has('thunderAxes')) {
+          const tx = target.x;
+          const ty = target.y;
+          const burst = this.queryCopy(tx, ty, 56);
+          for (const e of burst) {
+            if (e === target) continue;
+            this.chillEnemy(e, 1);
+            this.hurtEnemy(e, s.damage * 0.5, true);
+          }
+          this.pushFx('nova', tx, ty, 0, 0, 56, '#9fdcff', 0.2);
+        }
+      }
+      if (s.pierce <= 0) s.alive = false;
+      else s.pierce--;
+    }
+  }
+
+  private stepOrb(s: Shot, dt: number): void {
+    // pull chilled foes in (Glacial Singularity)
+    if (this.synergies.has('glacialSingularity')) {
+      const pull = this.query(s.x, s.y, 130);
+      for (const e of pull) {
+        if (e.boss || e.elite || e.chill <= 0) continue;
+        const dx = s.x - e.x;
+        const dy = s.y - e.y;
+        const d = Math.sqrt(dx * dx + dy * dy) || 1;
+        e.x += (dx / d) * 70 * dt;
+        e.y += (dy / d) * 70 * dt;
+      }
+    }
+    s.aux -= dt;
+    if (s.aux <= 0) {
+      s.aux = 0.35;
+      const zap = this.queryCopy(s.x, s.y, s.radius);
+      let n = 0;
+      for (const e of zap) {
+        if (n++ >= 3) break;
+        this.pushFx('bolt', s.x, s.y, 0, 0, 0, '#b37dff', 0.1, e.x, e.y);
+        this.hurtEnemy(e, s.damage, false, false, n === 1);
+      }
+    }
+    if (this.synergies.has('arcaneMeteor')) {
+      s.aux2 -= dt;
+      if (s.aux2 <= 0) {
+        s.aux2 = 0.7;
+        const t = this.nearestEnemy(s.x, s.y, 150);
+        if (t) this.explode(t.x, t.y, 60, s.damage * 3, '#ff7a33', true, s.damage, 2);
+      }
+    }
+  }
+
+  private stepZones(dt: number): void {
+    for (const z of this.zones) {
+      if (!z.alive) continue;
+      z.life -= dt;
+      if (z.life <= 0) {
+        z.alive = false;
+        continue;
+      }
+      z.tick -= dt;
+      if (z.tick > 0) continue;
+      z.tick = 0.4;
+      const hits = this.queryCopy(z.x, z.y, z.radius);
+      for (const e of hits) {
+        this.chillEnemy(e, 0.5);
+        this.hurtEnemy(e, z.dps * 0.4, false, false, false);
+      }
+    }
+  }
+
+  private flushBlasts(): void {
+    if (this.blasts.length === 0) return;
+    // swap buffers instead of allocating a new array
+    const list = this.blasts;
+    this.blasts = this.blastsSpare;
+    this.blastsSpare = list;
+    for (let i = 0; i < list.length; i += 3) {
+      const x = list[i];
+      const y = list[i + 1];
+      const v = list[i + 2];
+      if (v < 0) {
+        // Iron Bastion mini Thunder Clap
+        const hits = this.queryCopy(x, y, 90);
+        for (const e of hits) {
+          this.chillEnemy(e, 1.2);
+          this.hurtEnemy(e, -v);
+        }
+        this.pushFx('nova', x, y, 0, 0, 90, '#73ccff', 0.3);
+      } else this.explode(x, y, 60, v, '#ff8a3d', false);
+    }
+    list.length = 0;
+  }
+
+  private stepGems(dt: number): void {
+    const magnet = RUN.baseMagnet * this.magnetMul * this.base.pullMul;
+    for (const g of this.gems) {
+      if (!g.alive) continue;
+      const dx = this.px - g.x;
+      const dy = this.py - g.y;
+      const d2 = dx * dx + dy * dy;
+      if (!g.pulled && d2 < magnet * magnet) g.pulled = true;
+      if (g.pulled) {
+        const d = Math.sqrt(d2) || 1;
+        const v = 260 + Math.max(0, 420 - d);
+        g.x += (dx / d) * v * dt;
+        g.y += (dy / d) * v * dt;
+        if (d < 14) {
+          g.alive = false;
+          this.gainXp(g.value);
+        }
+      }
+    }
+  }
+
+  private compact(): void {
+    compactInto(this.enemies, this.enemyPool);
+    compactInto(this.gems, this.gemPool);
+    compactInto(this.shots, this.shotPool);
+    compactInto(this.zones, this.zonePool);
+    compactInto(this.fx, this.fxPool);
+    compactInto(this.texts, this.textPool);
+  }
+}
+
+function compactInto<T extends { alive: boolean }>(list: T[], pool: T[]): void {
+  let w = 0;
+  for (let r = 0; r < list.length; r++) {
+    const it = list[r];
+    if (it.alive) list[w++] = it;
+    else pool.push(it);
+  }
+  list.length = w;
+}

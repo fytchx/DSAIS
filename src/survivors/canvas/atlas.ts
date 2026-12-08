@@ -1,0 +1,152 @@
+// Sprite atlas: one PNG (canvas/art/atlas.png, built by scripts/art/pack.py)
+// plus three variants made once at load: mirrored, white (hit flash) and
+// white-mirrored. Drawing is a single drawImage from one of four images.
+
+import { ATLAS, FX_ATLAS, type Rect } from './art/atlasData';
+
+type Src = HTMLImageElement | HTMLCanvasElement;
+
+export class Atlas {
+  ready = false;
+  private srcs: Src[] = []; // [normal, flipped, white, whiteFlipped]
+  private listeners: (() => void)[] = [];
+
+  load(url: string): void {
+    if (typeof Image === 'undefined') return; // tests / SSR
+    const img = new Image();
+    img.onload = () => {
+      const flip = document.createElement('canvas');
+      flip.width = img.width;
+      flip.height = img.height;
+      const fg = flip.getContext('2d')!;
+      fg.translate(img.width, 0);
+      fg.scale(-1, 1);
+      fg.drawImage(img, 0, 0);
+      const white = (src: Src) => {
+        const c = document.createElement('canvas');
+        c.width = img.width;
+        c.height = img.height;
+        const g = c.getContext('2d')!;
+        g.drawImage(src, 0, 0);
+        g.globalCompositeOperation = 'source-in';
+        g.fillStyle = '#ffffff';
+        g.fillRect(0, 0, c.width, c.height);
+        return c;
+      };
+      this.srcs = [img, flip, white(img), white(flip)];
+      this.ready = true;
+      for (const f of this.listeners) f();
+      this.listeners.length = 0;
+    };
+    img.src = url;
+  }
+
+  onReady(f: () => void): void {
+    if (this.ready) f();
+    else this.listeners.push(f);
+  }
+
+  frames(sheet: string, anim: string): Rect[] | undefined {
+    return ATLAS.sprites[sheet]?.[anim];
+  }
+
+  get floorTiles(): Rect[] {
+    return ATLAS.floor;
+  }
+
+  get image(): Src | undefined {
+    return this.srcs[0];
+  }
+
+  /**
+   * Draw a frame with its feet at (x, footY), `h` world px tall (width keeps
+   * the frame's aspect). Art faces right; flip mirrors it.
+   */
+  draw(ctx: CanvasRenderingContext2D, r: Rect, x: number, footY: number, h: number, flip: boolean, white: boolean): void {
+    const src = this.srcs[(flip ? 1 : 0) + (white ? 2 : 0)];
+    if (!r || !src) return;
+    const sx = flip ? ATLAS.w - r[0] - r[2] : r[0];
+    const w = (r[2] * h) / r[3];
+    ctx.drawImage(src, sx, r[1], r[2], r[3], x - w / 2, footY - h, w, h);
+  }
+}
+
+let shared: Atlas | null = null;
+
+/** One atlas for the whole app, loaded on first use. */
+export function getAtlas(): Atlas {
+  if (!shared) {
+    shared = new Atlas();
+    shared.load(new URL('./art/atlas.png', import.meta.url).href);
+  }
+  return shared;
+}
+
+/**
+ * White effect shapes (canvas/art/fx.png). Each colour gets its own tinted
+ * copy, made once on first use, so drawing an effect is one drawImage.
+ */
+export class FxAtlas {
+  ready = false;
+  private img: HTMLImageElement | null = null;
+  private tints = new Map<string, HTMLCanvasElement>();
+
+  load(url: string): void {
+    if (typeof Image === 'undefined') return;
+    const img = new Image();
+    img.onload = () => {
+      this.img = img;
+      // tint the common colours now so the first cast doesn't hitch
+      for (const c of ['#e0a050', '#f27a2e', '#ffd147', '#b37dff', '#bfefff', '#c99bff']) this.tinted(c);
+      this.ready = true;
+    };
+    img.src = url;
+  }
+
+  frames(name: string): Rect[] | undefined {
+    return FX_ATLAS[name];
+  }
+
+  tinted(color: string): HTMLCanvasElement | null {
+    if (!this.img) return null;
+    let c = this.tints.get(color);
+    if (!c) {
+      c = document.createElement('canvas');
+      c.width = this.img.width;
+      c.height = this.img.height;
+      const g = c.getContext('2d')!;
+      g.drawImage(this.img, 0, 0);
+      g.globalCompositeOperation = 'source-in';
+      g.fillStyle = color;
+      g.fillRect(0, 0, c.width, c.height);
+      this.tints.set(color, c);
+    }
+    return c;
+  }
+
+  /** Draw frame `r` tinted `color`, centred on x,y, w by h, rotated `rot`. */
+  draw(ctx: CanvasRenderingContext2D, r: Rect, color: string, x: number, y: number, w: number, h: number, rot: number): void {
+    const src = this.tinted(color);
+    if (!src) return;
+    if (rot === 0) {
+      ctx.drawImage(src, r[0], r[1], r[2], r[3], x - w / 2, y - h / 2, w, h);
+      return;
+    }
+    const c = Math.cos(rot);
+    const s = Math.sin(rot);
+    ctx.save();
+    ctx.transform(c, s, -s, c, x, y);
+    ctx.drawImage(src, r[0], r[1], r[2], r[3], -w / 2, -h / 2, w, h);
+    ctx.restore();
+  }
+}
+
+let sharedFx: FxAtlas | null = null;
+
+export function getFxAtlas(): FxAtlas {
+  if (!sharedFx) {
+    sharedFx = new FxAtlas();
+    sharedFx.load(new URL('./art/fx.png', import.meta.url).href);
+  }
+  return sharedFx;
+}

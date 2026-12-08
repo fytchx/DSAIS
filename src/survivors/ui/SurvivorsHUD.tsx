@@ -1,0 +1,592 @@
+// Run screen: canvas + ornate lean HUD. The game loop never goes through React:
+// the canvas and HUD bars are written directly each frame, and React only
+// re-renders when the run state changes (level-up, pause, death, victory).
+
+import React, { useEffect, useRef, useState } from 'react';
+import { ABILITIES, ELITE_RULES, MAX_ABILITY_LEVEL, SYNERGIES } from '../data/index';
+import { STEP, SurvivorsSim, type Choice, type SimBanner } from '../engine/sim';
+import { SurvivorsRenderer } from '../canvas/renderer';
+import { LevelUpModal } from './LevelUpModal';
+import { RunEndModal } from './RunEndModal';
+import type { RunSetup } from './CampfireHub';
+import type { RunRewards } from '../engine/lootAndCraft';
+import { buzz, getSettings, onSettings, QUALITY_DPR, stickVector } from '../settings';
+import { SettingsModal } from './SettingsModal';
+import { DEV_MENU, RunDevMenu } from './DevMenu';
+import { useSettings } from './useSettings';
+import { iconFor } from './icons';
+import { CurrencyIcon, HeaderPlaque, OrnatePanel, UiGlyph } from './OrnateUI';
+
+function fmtTime(t: number): string {
+  const s = Math.max(0, Math.floor(t));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+interface Stick {
+  id: number;
+  ox: number;
+  oy: number;
+  x: number;
+  y: number;
+}
+
+export const SurvivorsHUD: React.FC<{
+  setup: RunSetup;
+  onRestart: () => void;
+  onQuit: () => void;
+  /** Called exactly once when the run ends; pays out and returns the rewards. */
+  onFinish: (sim: SurvivorsSim) => RunRewards;
+}> = ({ setup, onRestart, onQuit, onFinish }) => {
+  const debug = typeof location !== 'undefined' && new URLSearchParams(location.search).has('debug');
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const simRef = useRef<SurvivorsSim | null>(null);
+  if (!simRef.current)
+    simRef.current = new SurvivorsSim({
+      classId: setup.classId,
+      starters: setup.starters,
+      seed: (Date.now() & 0xffff) + 1,
+      bonuses: setup.bonuses,
+      enhancers: setup.enhancers,
+      rerollTokens: setup.rerollTokens,
+    });
+  const sim = simRef.current;
+
+  const hpRef = useRef<HTMLDivElement>(null);
+  const hpText = useRef<HTMLSpanElement>(null);
+  const xpRef = useRef<HTMLDivElement>(null);
+  const lvRef = useRef<HTMLSpanElement>(null);
+  const timeRef = useRef<HTMLSpanElement>(null);
+  const teRef = useRef<HTMLSpanElement>(null);
+  const chestRef = useRef<HTMLSpanElement>(null);
+  const waveRef = useRef<HTMLSpanElement>(null);
+  const killsRef = useRef<HTMLSpanElement>(null);
+  const chargeFill = useRef<HTMLDivElement>(null);
+  const chipsRef = useRef<HTMLDivElement>(null);
+  const fpsRef = useRef<HTMLSpanElement>(null);
+  const stickBase = useRef<HTMLDivElement>(null);
+  const stickKnob = useRef<HTMLDivElement>(null);
+
+  const settings = useSettings();
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [runState, setRunState] = useState(sim.state);
+  const [choices, setChoices] = useState<Choice[]>([]);
+  const [paused, setPaused] = useState(false);
+  const [confirmAbandon, setConfirmAbandon] = useState(false);
+  const [devOpen, setDevOpen] = useState(false);
+  const [banner, setBanner] = useState<string | null>(null);
+  const [eliteBanner, setEliteBanner] = useState<SimBanner | null>(null);
+  const [abilityCount, setAbilityCount] = useState(sim.abilities.length);
+  const pausedRef = useRef(false);
+  const [rewards, setRewards] = useState<RunRewards | null>(null);
+  const finishedRef = useRef(false);
+  const goldRef = useRef<HTMLSpanElement>(null);
+  pausedRef.current = paused || settingsOpen || devOpen;
+
+  const keys = useRef(new Set<string>());
+  const stick = useRef<Stick | null>(null);
+
+  // ---------------------------------------------------------------- loop
+  useEffect(() => {
+    const canvas = canvasRef.current!;
+    const ctx = canvas.getContext('2d', { alpha: false })!;
+    const renderer = new SurvivorsRenderer();
+    let cssW = 0;
+    let cssH = 0;
+    let dpr = 1;
+    const applySettings = () => {
+      const st = getSettings();
+      renderer.showDamage = st.damageNumbers;
+      renderer.reducedFx = st.effects === 'reduced';
+      renderer.shake = st.screenShake;
+    };
+    const resize = () => {
+      dpr = Math.min(QUALITY_DPR[getSettings().quality], window.devicePixelRatio || 1);
+      cssW = canvas.clientWidth;
+      cssH = canvas.clientHeight;
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+      renderer.snap(sim, cssW, cssH);
+    };
+    resize();
+    applySettings();
+    const offSettings = onSettings(() => {
+      applySettings();
+      resize();
+    });
+    window.addEventListener('resize', resize);
+    window.visualViewport?.addEventListener('resize', resize);
+
+    let raf = 0;
+    let bannerTimer = 0;
+    let last = performance.now();
+    let lastState = sim.state;
+    let hudT = 0;
+    let fpsFrames = 0;
+    let fpsT = 0;
+    const MAX_HP_W = 100;
+
+    let lastHurt = 0;
+    let lastBuzz = 0;
+    let lastHp = -1;
+    let lastXp = -1;
+    let lastCd = -1;
+    const frame = (now: number) => {
+      raf = requestAnimationFrame(frame);
+      let dt = Math.max(0, (now - last) / 1000);
+      last = now;
+      if (dt > 0.1) dt = 0.1;
+
+      let mx = 0;
+      let my = 0;
+      const k = keys.current;
+      if (k.has('a') || k.has('arrowleft')) mx -= 1;
+      if (k.has('d') || k.has('arrowright')) mx += 1;
+      if (k.has('w') || k.has('arrowup')) my -= 1;
+      if (k.has('s') || k.has('arrowdown')) my += 1;
+      const st = stick.current;
+      if (st) {
+        const v = stickVector(st.x - st.ox, st.y - st.oy, settingsRef.current);
+        if (v[0] !== 0 || v[1] !== 0) {
+          mx = v[0];
+          my = v[1];
+        }
+      }
+      sim.input.mx = mx;
+      sim.input.my = my;
+
+      if (!pausedRef.current) {
+        const n = Math.max(1, Math.ceil(dt / STEP - 1e-6));
+        const sub = dt / n;
+        for (let i = 0; i < n; i++) sim.step(sub);
+      }
+
+      renderer.draw(ctx, sim, cssW, cssH, dpr, dt);
+
+      // HUD writes (cheap; no React)
+      const hpPct = (sim.hp / sim.maxHp) * MAX_HP_W;
+      const hpQ = Math.round(hpPct * 4);
+      if (hpQ !== lastHp && hpRef.current) hpRef.current.style.width = `${hpQ / 4}%`;
+      lastHp = hpQ;
+      const xpQ = Math.round((sim.xp / sim.xpNext) * 400);
+      if (xpQ !== lastXp && xpRef.current) xpRef.current.style.width = `${xpQ / 4}%`;
+      lastXp = xpQ;
+      const cdQ = Math.round((sim.dashCd / (sim.move.cooldown * sim.base.dashCdMul)) * 100);
+      if (cdQ !== lastCd && chargeFill.current) chargeFill.current.style.height = `${cdQ}%`;
+      lastCd = cdQ;
+      hudT += dt;
+      if (hudT > 0.2) {
+        hudT = 0;
+        if (hpText.current) hpText.current.textContent = `${Math.ceil(sim.hp)} / ${sim.maxHp}`;
+        if (lvRef.current) lvRef.current.textContent = `Lv ${sim.level}`;
+        if (timeRef.current) {
+          timeRef.current.textContent = sim.wardenSpawned ? 'THE WARDEN' : fmtTime(sim.act.duration - sim.time);
+        }
+        if (killsRef.current) killsRef.current.textContent = `${sim.stats.kills}`;
+        if (goldRef.current) goldRef.current.textContent = `${sim.goldFound}`;
+        if (teRef.current) teRef.current.textContent = `${sim.talentFound}`;
+        if (chestRef.current) chestRef.current.textContent = `${sim.chestsFound}`;
+        if (waveRef.current) waveRef.current.textContent = sim.wardenSpawned ? sim.act.name : sim.wave.name;
+        const chips = chipsRef.current?.children;
+        if (chips) {
+          for (let i = 0; i < chips.length && i < sim.abilities.length; i++) {
+            const a = sim.abilities[i];
+            const fill = chips[i].firstElementChild as HTMLElement | null;
+            if (fill) fill.style.height = `${Math.max(0, Math.min(1, a.cd / a.cooldown)) * 100}%`;
+          }
+        }
+      }
+      fpsFrames++;
+      fpsT += dt;
+      if (fpsT >= 1) {
+        if (fpsRef.current) fpsRef.current.textContent = `${fpsFrames} fps · ${sim.enemies.length} foes`;
+        fpsFrames = 0;
+        fpsT = 0;
+      }
+
+      if (sim.hurtFlash > lastHurt + 0.05 && now - lastBuzz > 300) {
+        buzz(22);
+        lastBuzz = now;
+      }
+      lastHurt = sim.hurtFlash;
+
+      if (sim.state !== lastState) {
+        lastState = sim.state;
+        if (sim.state === 'levelup') buzz(35);
+        setRunState(sim.state);
+        setChoices(sim.state === 'levelup' ? sim.choices.slice() : []);
+        setAbilityCount(sim.abilities.length);
+        if ((sim.state === 'dead' || sim.state === 'won') && !finishedRef.current) {
+          finishedRef.current = true;
+          setRewards(onFinish(sim));
+        }
+      }
+      if (sim.banners.length) {
+        const b = sim.banners.shift()!;
+        setEliteBanner(b);
+        window.clearTimeout(bannerTimer);
+        bannerTimer = window.setTimeout(() => setEliteBanner(null), ELITE_RULES.bannerSeconds * 1000);
+        if (b.text === 'ELITE INCOMING') buzz(60);
+      }
+      if (sim.newSynergies.length) {
+        const id = sim.newSynergies.shift()!;
+        const s = SYNERGIES.find((x) => x.id === id);
+        if (s) {
+          setBanner(`Synergy! ${s.name}`);
+          window.setTimeout(() => setBanner(null), 2600);
+        }
+      }
+    };
+    raf = requestAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(bannerTimer);
+      offSettings();
+      window.removeEventListener('resize', resize);
+      window.visualViewport?.removeEventListener('resize', resize);
+    };
+  }, [sim]);
+
+  // ---------------------------------------------------------------- keys
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
+      if (k === ' ' || k === 'shift' || k === 'e') {
+        sim.input.dash = true;
+        e.preventDefault();
+        return;
+      }
+      if (k === 'escape' || k === 'p') {
+        setConfirmAbandon(false);
+        setPaused((p) => !p);
+        return;
+      }
+      if (debug && k === 'l') sim.grantLevel();
+      if (sim.state === 'levelup' && (k === '1' || k === '2' || k === '3')) {
+        pick(Number(k) - 1);
+        return;
+      }
+      keys.current.add(k);
+    };
+    const up = (e: KeyboardEvent) => keys.current.delete(e.key.toLowerCase());
+    const blur = () => keys.current.clear();
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    window.addEventListener('blur', blur);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+      window.removeEventListener('blur', blur);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sim, debug]);
+
+  const pick = (i: number) => {
+    sim.choose(i);
+    setAbilityCount(sim.abilities.length);
+    setRunState(sim.state);
+    setChoices(sim.state === 'levelup' ? sim.choices.slice() : []);
+  };
+
+  // ---------------------------------------------------------------- stick
+  const fixedCenter = (): [number, number] => {
+    const st = settingsRef.current;
+    const vv = window.visualViewport;
+    const w = vv?.width ?? window.innerWidth;
+    const h = vv?.height ?? window.innerHeight;
+    const off = st.stickSize + 34;
+    return [st.leftHanded ? w - off : off, h - off - 70];
+  };
+  const showStick = (s: Stick | null) => {
+    const b = stickBase.current;
+    const kn = stickKnob.current;
+    if (!b || !kn) return;
+    const st = settingsRef.current;
+    const R = st.stickSize;
+    const half = R + 4;
+    b.style.width = b.style.height = `${half * 2}px`;
+    b.style.opacity = String(st.stickOpacity);
+    if (!s) {
+      if (st.stickMode === 'fixed') {
+        const [fx, fy] = fixedCenter();
+        b.style.display = 'block';
+        b.style.transform = `translate(${fx - half}px, ${fy - half}px)`;
+        kn.style.transform = `translate(${half - 22}px, ${half - 22}px)`;
+      } else b.style.display = 'none';
+      return;
+    }
+    b.style.display = 'block';
+    b.style.transform = `translate(${s.ox - half}px, ${s.oy - half}px)`;
+    const dx = s.x - s.ox;
+    const dy = s.y - s.oy;
+    const len = Math.hypot(dx, dy);
+    const m = len > R ? R / len : 1;
+    kn.style.transform = `translate(${dx * m + half - 22}px, ${dy * m + half - 22}px)`;
+  };
+  useEffect(() => {
+    if (!stick.current) showStick(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.stickMode, settings.stickSize, settings.stickOpacity, settings.leftHanded]);
+
+  const onDown = (e: React.PointerEvent) => {
+    if (stick.current) return;
+    (e.target as Element).setPointerCapture?.(e.pointerId);
+    let ox = e.clientX;
+    let oy = e.clientY;
+    if (settingsRef.current.stickMode === 'fixed') [ox, oy] = fixedCenter();
+    stick.current = { id: e.pointerId, ox, oy, x: e.clientX, y: e.clientY };
+    showStick(stick.current);
+  };
+  const onMove = (e: React.PointerEvent) => {
+    const s = stick.current;
+    if (!s || s.id !== e.pointerId) return;
+    s.x = e.clientX;
+    s.y = e.clientY;
+    if (settingsRef.current.stickMode === 'dynamic') {
+      const R = settingsRef.current.stickSize;
+      const dx = s.x - s.ox;
+      const dy = s.y - s.oy;
+      const len = Math.hypot(dx, dy);
+      if (len > R) {
+        s.ox = s.x - (dx / len) * R;
+        s.oy = s.y - (dy / len) * R;
+      }
+    }
+    showStick(s);
+  };
+  const onUp = (e: React.PointerEvent) => {
+    const s = stick.current;
+    if (!s || s.id !== e.pointerId) return;
+    stick.current = null;
+    showStick(null);
+  };
+
+  useEffect(() => {
+    const vis = () => {
+      if (document.hidden && settingsRef.current.autoPause && sim.state === 'playing') setPaused(true);
+      keys.current.clear();
+      stick.current = null;
+      showStick(null);
+    };
+    document.addEventListener('visibilitychange', vis);
+    return () => document.removeEventListener('visibilitychange', vis);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sim]);
+
+  const moveIcon = iconFor(sim.move.id);
+
+  return (
+    <div className="sv-run">
+      <canvas ref={canvasRef} className="sv-canvas" />
+      <div
+        className="sv-touch"
+        onPointerDown={onDown}
+        onPointerMove={onMove}
+        onPointerUp={onUp}
+        onPointerCancel={onUp}
+      />
+      <div ref={stickBase} className="sv-stick" style={{ display: 'none' }}>
+        <div ref={stickKnob} className="sv-stick-knob" />
+      </div>
+
+      {/* Top Ornate HUD */}
+      <div className="sv-hud-top">
+        <div className="sv-row">
+          <span ref={lvRef} className="sv-lv">Lv 1</span>
+          <span ref={timeRef} className="sv-time">10:00</span>
+          <span className="sv-hud-stat sv-kills" title="Kills">
+            <UiGlyph name="crossed_swords" size={14} />
+            <span ref={killsRef}>0</span>
+          </span>
+          <span className="sv-hud-stat sv-gold" title="Gold">
+            <CurrencyIcon kind="gold" size={14} />
+            <span ref={goldRef}>0</span>
+          </span>
+          <div className="sv-hud-btns">
+            {DEV_MENU && (
+              <button
+                className="sv-dev-chip sv-dev-chip-hud"
+                onClick={() => setDevOpen(true)}
+                aria-label="Developer Menu"
+              >
+                DEV
+              </button>
+            )}
+            <button
+              className="sv-pause"
+              aria-label="Pause"
+              onClick={() => {
+                setConfirmAbandon(false);
+                setPaused(true);
+              }}
+            >
+              II
+            </button>
+          </div>
+        </div>
+
+        <div className="sv-row sv-row-sub">
+          <span ref={waveRef} className="sv-wave">{sim.wave.name}</span>
+          <span className="sv-hud-stat sv-te" title="Talent Essence">
+            <CurrencyIcon kind="talentEssence" size={13} />
+            <span ref={teRef}>0</span>
+          </span>
+          <span className="sv-hud-stat sv-chests" title="Gear Chests">
+            <UiGlyph name="nav_inventory" size={13} />
+            <span ref={chestRef}>0</span>
+          </span>
+        </div>
+
+        <div className="sv-xp-wrap">
+          <div className="sv-xp">
+            <div ref={xpRef} className="sv-xp-fill" />
+          </div>
+          <img src="/assets/ui/bars/bar-progress-frame.svg" alt="" aria-hidden="true" className="sv-bar-frame" />
+        </div>
+
+        <div className="sv-hp-wrap">
+          <div className="sv-hp">
+            <div ref={hpRef} className="sv-hp-fill" />
+            <span ref={hpText} className="sv-hp-text">{sim.hp} / {sim.maxHp}</span>
+          </div>
+          <img src="/assets/ui/bars/bar-health-frame.svg" alt="" aria-hidden="true" className="sv-bar-frame" />
+        </div>
+
+        {(debug || settings.showFps) && <span ref={fpsRef} className="sv-fps" />}
+      </div>
+
+      {/* Auto-cast ability chips */}
+      <div ref={chipsRef} className={`sv-chips${settings.leftHanded ? ' sv-left' : ''}`} data-n={abilityCount}>
+        {sim.abilities.map((a) => (
+          <div key={a.def.id} className="sv-chip" style={{ borderColor: a.def.color }}>
+            <div className="sv-chip-cd" />
+            {iconFor(a.def.id) ? (
+              <img src={iconFor(a.def.id)!} alt="" />
+            ) : (
+              <span style={{ color: a.def.color }}>{a.def.glyph}</span>
+            )}
+            <small>{a.level >= MAX_ABILITY_LEVEL ? 'MAX' : `Lv${a.level}`}</small>
+          </div>
+        ))}
+      </div>
+
+      {/* Manual Charge / Blink button */}
+      <button
+        className={`sv-charge${settings.leftHanded ? ' sv-left' : ''}`}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          sim.input.dash = true;
+          buzz(15);
+        }}
+        aria-label={sim.move.name}
+        style={{ borderColor: sim.move.color, color: sim.move.color }}
+      >
+        <div ref={chargeFill} className="sv-charge-cd" />
+        {moveIcon && <img src={moveIcon} alt="" className="sv-charge-icon" aria-hidden="true" />}
+        <span>{sim.move.name.toUpperCase()}</span>
+      </button>
+
+      {banner && <div className="sv-banner">{banner}</div>}
+      {eliteBanner && (
+        <div className="sv-elite-banner" style={{ color: eliteBanner.color }}>
+          <div className="sv-elite-banner-title">{eliteBanner.text}</div>
+          <div className="sv-elite-banner-sub">{eliteBanner.sub}</div>
+        </div>
+      )}
+
+      {runState === 'levelup' && (
+        <LevelUpModal
+          level={sim.level - sim.pendingLevels + 1}
+          choices={choices}
+          rerolls={sim.rerolls}
+          onPick={pick}
+          onReroll={() => {
+            sim.reroll();
+            setChoices(sim.choices.slice());
+          }}
+        />
+      )}
+
+      {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} />}
+      {devOpen && (
+        <RunDevMenu
+          sim={sim}
+          onClose={() => {
+            setAbilityCount(sim.abilities.length);
+            setDevOpen(false);
+          }}
+        />
+      )}
+
+      {paused && !settingsOpen && !devOpen && runState === 'playing' && (
+        <div className="sv-modal">
+          <OrnatePanel className="sv-modal-box sv-enter-anim">
+            <HeaderPlaque>
+              <h2 className="sv-plaque-h2">Paused</h2>
+            </HeaderPlaque>
+
+            <div className="sv-build">
+              {sim.abilities.map((a) => (
+                <div key={a.def.id} className="sv-build-row">
+                  <span className="sv-build-icon" style={{ borderColor: a.def.color }}>
+                    {iconFor(a.def.id) ? <img src={iconFor(a.def.id)!} alt="" /> : a.def.glyph}
+                  </span>
+                  <span className="sv-build-name">{ABILITIES[a.def.id].name}</span>
+                  <b>Lv {a.level}</b>
+                </div>
+              ))}
+              {[...sim.synergies].map((id) => (
+                <div key={id} className="sv-syn-own">
+                  Synergy: {SYNERGIES.find((s) => s.id === id)?.name}
+                </div>
+              ))}
+            </div>
+
+            <div className="sv-modal-actions">
+              <button className="sv-btn sv-btn-primary" onClick={() => setPaused(false)}>
+                Resume
+              </button>
+              <button className="sv-btn" onClick={() => setSettingsOpen(true)}>
+                Settings
+              </button>
+              {DEV_MENU && (
+                <button className="sv-btn sv-dev-btn" onClick={() => setDevOpen(true)}>
+                  Dev Menu
+                </button>
+              )}
+              {!confirmAbandon ? (
+                <button className="sv-btn sv-btn-danger" onClick={() => setConfirmAbandon(true)}>
+                  Abandon Run
+                </button>
+              ) : (
+                <div className="sv-confirm-box">
+                  <p className="sv-confirm-msg">End this run now and lose unbanked wave progress?</p>
+                  <div className="sv-confirm-row">
+                    <button className="sv-btn sv-btn-danger" onClick={onQuit}>
+                      Confirm Abandon
+                    </button>
+                    <button className="sv-btn" onClick={() => setConfirmAbandon(false)}>
+                      Keep Fighting
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </OrnatePanel>
+        </div>
+      )}
+
+      {(runState === 'dead' || runState === 'won') && (
+        <RunEndModal
+          won={runState === 'won'}
+          stats={sim.stats}
+          rewards={rewards}
+          synergies={[...sim.synergies].map((id) => SYNERGIES.find((x) => x.id === id)?.name ?? id)}
+          onRestart={onRestart}
+          onCampfire={onQuit}
+        />
+      )}
+    </div>
+  );
+};
